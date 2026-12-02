@@ -90,6 +90,11 @@
     "input[type='file']"
   ],
   "modeChips": {
+    "task": [
+      "button.gem-segmented-button-action:has-text('Task')",
+      "button[role='tab']:has-text('Task')",
+      "button.gem-segmented-button-action:has-text('任务')"
+    ],
     "deep_research": [
       "gem-menu-item:has-text('Deep research')",
       "gem-menu-item:has-text('Deep Research')",
@@ -120,6 +125,12 @@
       "button:has-text('Create video')"
     ]
   },
+  "taskActiveIndicators": [
+    "button.gem-segmented-button-action[aria-pressed='true']:has-text('Task')",
+    "button.gem-segmented-button-action[aria-pressed='true']:has-text('任务')",
+    "remy-plan-pill",
+    "spark-thinking-steps"
+  ],
   "deepResearchConfirmButton": [
     "button:has-text('Start research')",
     "button:has-text('开始研究')",

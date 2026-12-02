@@ -37,13 +37,20 @@ local daemon so long-running web tasks (Deep Research, video generation) survive
 ### 2. Discover Live Models, Modes & Gems
 - Before promising a specific web model or feature on an unfamiliar account, call
   `gemini_web_list_capabilities(account="<id>")` to read the live model menu,
-  supported modes (`chat`, `deep_research`, `canvas`, `image`, `video`), and visible Gems.
+  supported modes (`chat`, `task`, `deep_research`, `canvas`, `image`, `video`), and visible Gems.
 
 ### 3. Choose the Right Execution Tool
-- **Quick Q&A / Canvas / File Upload / Single Image**:
+- **Quick Q&A / Task Mode / Canvas / File Upload / Single Image**:
   Call `gemini_web_ask(prompt, account?, model?, mode?, gem?, files?, conversation_id?, allow_parallel?)`.
+  - Pass `mode="task"` to use Gemini Web's native multi-step `Task` mode.
   - Always save and reuse the returned `conversationId` when the user asks a
     follow-up question on the same topic or image.
+- **Token-Saving Heavy Offload (`/gemini-web-tokensave`)**:
+  When the user wants to save Antigravity tokens on heavy file analysis, long-form writing,
+  summarization, or multi-file code drafting, use `gemini_web_tokensave_run` (daemon-side
+  context bundling + atomic disk offload + compact digest + mechanical QA) and
+  `gemini_web_tokensave_apply` (dry-run diff review + zero-output-token atomic apply with
+  backup & test-gated rollback). See the bundled `gemini-web-tokensave` skill for full discipline.
 - **Video Generation or Heavy Multi-Minute Tasks**:
   Use `gemini_web_start_task(...)` to get a `task_id` immediately, then poll
   `gemini_web_get_task_status(task_id="<id>")` until `status` is `completed` or `failed`.

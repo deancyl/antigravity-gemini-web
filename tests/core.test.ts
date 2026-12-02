@@ -29,6 +29,14 @@ import {
   StateStore,
   writeJsonAtomic,
 } from "../src/storage.js";
+import {
+  applyStagedFiles,
+  buildTokenSavePrompt,
+  formatCompactTaskRecord,
+  materializeAndAuditOutput,
+  prepareContextUpload,
+  resolveTokenSaveRoute,
+} from "../src/tokensave.js";
 import { BridgeError } from "../src/types.js";
 
 function createTempToolRoot(): string {
@@ -277,12 +285,19 @@ test("mcp-server: stdio initialize + tools/list exposes all gemini_web_* tools",
       "gemini_web_confirm_deep_research",
       "gemini_web_get_task_status",
       "gemini_web_list_conversations",
+      "gemini_web_tokensave_run",
+      "gemini_web_tokensave_apply",
     ]) {
       assert.ok(names.includes(expected), `Missing MCP tool: ${expected}`);
     }
     const listAccountsTool = listResp.result.tools.find((t) => t.name === "gemini_web_list_accounts");
     assert.ok(listAccountsTool?.inputSchema?.properties?.refresh_stale, "refresh_stale param missing");
     assert.ok(listAccountsTool?.inputSchema?.properties?.refresh_all, "refresh_all param missing");
+    const statusTool = listResp.result.tools.find((t) => t.name === "gemini_web_get_task_status");
+    assert.ok(statusTool?.inputSchema?.properties?.compact, "compact param missing on get_task_status");
+    const askTool = listResp.result.tools.find((t) => t.name === "gemini_web_ask");
+    const askModeProp = askTool?.inputSchema?.properties?.mode as { enum?: string[] } | undefined;
+    assert.ok(askModeProp?.enum?.includes("task"), "task mode missing from gemini_web_ask enum");
   } finally {
     child.kill();
   }
@@ -322,7 +337,7 @@ test("account-router: pro_first policy, capability filtering, conversation lock,
     const cfg = {
       defaultAccount: "pro_primary",
       routingPolicy: "pro_first" as const,
-      quotaCooldownMinutes: { chat: 30, image: 60, canvas: 60, deep_research: 120, video: 360 },
+      quotaCooldownMinutes: { chat: 30, task: 60, image: 60, canvas: 60, deep_research: 120, video: 360 },
     };
 
     // 1. pro_first orders pro before free for image, and only pro for video
@@ -331,6 +346,10 @@ test("account-router: pro_first policy, capability filtering, conversation lock,
 
     const vidRoute = resolveAccountCandidates(store.getSnapshot(), cfg, { mode: "video" });
     assert.deepEqual(vidRoute.candidates, ["pro_primary"]);
+
+    // Legacy Pro account without "task" in cached lastAvailableModes is still eligible for task mode
+    const taskRoute = resolveAccountCandidates(store.getSnapshot(), cfg, { mode: "task" });
+    assert.deepEqual(taskRoute.candidates, ["pro_primary"]);
 
     // 2. conversationId strictly locks to owning account
     const convRoute = resolveAccountCandidates(store.getSnapshot(), cfg, {
@@ -552,4 +571,294 @@ test("execution-guard & idle-first routing: single-thread default, opt-in parall
   // Layer 1: picks single stalest authenticated account (excludes need_auth)
   const nextReconcile = findNextStaleAccountForReconcile(staleState, { tierRefreshHours: 24 });
   assert.equal(nextReconcile?.id, "free_stale_cooled");
+});
+
+test("tokensave: context bundler prunes excluded dirs, blocks secrets, passes direct media, and enforces size cap", () => {
+  const tmp = createTempToolRoot();
+  const sampleRepo = path.join(tmp, "sample-repo");
+  const outDir = path.join(tmp, "out");
+  try {
+    fs.mkdirSync(path.join(sampleRepo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(sampleRepo, "node_modules", "pkg"), { recursive: true });
+    fs.mkdirSync(path.join(sampleRepo, ".git"), { recursive: true });
+
+    fs.writeFileSync(path.join(sampleRepo, "src", "app.ts"), "\uFEFFexport const x = 1;\nexport const y = 2;\n", "utf8");
+    fs.writeFileSync(path.join(sampleRepo, "src", "huge.txt"), "A".repeat(40_000), "utf8");
+    fs.writeFileSync(path.join(sampleRepo, ".env"), "API_KEY=secret123", "utf8");
+    fs.writeFileSync(path.join(sampleRepo, "private.key"), "DUMMY_KEY_MATERIAL_FOR_TEST", "utf8");
+    fs.writeFileSync(path.join(sampleRepo, "config.json"), "{\"token\":\"abc\"}", "utf8");
+    fs.writeFileSync(path.join(sampleRepo, "node_modules", "pkg", "index.js"), "ignored", "utf8");
+    fs.writeFileSync(path.join(sampleRepo, ".git", "HEAD"), "ref: refs/heads/main", "utf8");
+    fs.writeFileSync(path.join(sampleRepo, "report.pdf"), Buffer.from("%PDF-1.4\n1 0 obj\n%%EOF\n"));
+
+    const bundle = prepareContextUpload({
+      contextPaths: [sampleRepo],
+      maxBundleKb: 16,
+      outDir,
+    });
+
+    assert.ok(bundle.bundleFilePath && fs.existsSync(bundle.bundleFilePath));
+    // node_modules and .git must be pruned completely
+    assert.equal(bundle.bundledFiles.some((f) => f.path.includes("node_modules") || f.path.includes(".git")), false);
+    // Secrets & directory config.json must be skipped and transparently reported
+    assert.ok(bundle.skippedFiles.some((s) => s.path.endsWith(".env")));
+    assert.ok(bundle.skippedFiles.some((s) => s.path.endsWith("private.key")));
+    assert.ok(bundle.skippedFiles.some((s) => s.path.endsWith("config.json")));
+    // PDF passed directly as native attachment
+    assert.equal(bundle.directFiles.length, 1);
+    assert.ok(bundle.directFiles[0].path.endsWith("report.pdf"));
+    // BOM stripped and line numbers present
+    const bundleText = readTextUtf8Sig(bundle.bundleFilePath);
+    assert.ok(bundleText.includes("1: export const x = 1;"));
+    assert.equal(bundleText.includes("\uFEFF"), false);
+    // Size cap enforced via truncation
+    const hugeEntry = bundle.bundledFiles.find((f) => f.path.endsWith("huge.txt"));
+    assert.equal(hugeEntry?.truncated, true);
+    assert.ok(bundle.estimatedInputTokensOffloaded > 1000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("tokensave: output offloader, mechanical QA (lazy truncation/syntax/path guard), and honest net token ledger", () => {
+  const tmp = createTempToolRoot();
+  const paths = buildPaths(tmp);
+  try {
+    const mockMarkdown = [
+      "## Executive Summary",
+      "- Built clean math utility and tests.",
+      "- Verified edge cases with zero regressions.",
+      "",
+      "## Implementation",
+      "```js file:src/math.mjs",
+      "export function add(a, b) {",
+      "  return a + b;",
+      "}",
+      "```",
+      "",
+      "```js file:src/lazy.mjs",
+      "// ... existing code ...",
+      "export const broken = 1;",
+      "```",
+      "",
+      "```json file:src/bad.json",
+      "{ invalid json",
+      "```",
+      "",
+      "```js file:../escape.js",
+      "export const nope = 1;",
+      "```",
+      "",
+      "```js file:CON.js",
+      "export const nope2 = 1;",
+      "```",
+      "",
+      "## Verification Checklist",
+      "- Checked add(1, 2) === 3.",
+    ].join("\n");
+
+    const digest = materializeAndAuditOutput({
+      paths,
+      taskId: "ts-test-audit",
+      goal: "Write math utility",
+      taskType: "code",
+      requestedMode: "auto",
+      actualMode: "task",
+      askResult: {
+        accountId: "pro_a",
+        conversationId: "conv-123",
+        conversationUrl: "https://gemini.google.com/app/conv-123",
+        mode: "task",
+        text: mockMarkdown + "\n" + "Detailed design commentary. ".repeat(150),
+        markdownSource: "clipboard_hook",
+        media: [],
+        durationMs: 12000,
+      },
+      extractFiles: true,
+    });
+
+    assert.ok(fs.existsSync(digest.savedReportPath));
+    assert.ok(digest.summary.includes("Built clean math utility"));
+    assert.ok(digest.headings.some((h) => h.title === "Executive Summary"));
+    assert.ok(digest.headings.some((h) => h.title === "Verification Checklist"));
+    // Only safe paths staged (../escape.js and CON.js blocked)
+    assert.deepEqual(
+      digest.stagedFiles.map((f) => f.relativePath).sort(),
+      ["src/bad.json", "src/lazy.mjs", "src/math.mjs"],
+    );
+    assert.equal(digest.audit.passed, false);
+    assert.ok(digest.audit.issues.some((i) => i.code === "LAZY_TRUNCATION_PLACEHOLDER" && i.file === "src/lazy.mjs"));
+    assert.ok(digest.audit.issues.some((i) => i.code === "SYNTAX_ERROR" && i.file === "src/bad.json"));
+    assert.ok(digest.audit.issues.some((i) => i.code === "UNSAFE_STAGE_PATH" && i.file === "../escape.js"));
+    assert.ok(digest.audit.issues.some((i) => i.code === "UNSAFE_STAGE_PATH" && i.file === "CON.js"));
+    assert.equal(digest.tokenLedger.estimated, true);
+    assert.ok(digest.tokenLedger.offloadedOutputTokensEst > 500);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("tokensave: dry-run diff audit, atomic apply with backup, verify-fail auto-rollback, and manual rollback", () => {
+  const tmp = createTempToolRoot();
+  const paths = buildPaths(tmp);
+  const ws = path.join(tmp, "workspace");
+  try {
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "greet.mjs"), "export const greet = () => 'old';\n", "utf8");
+
+    const goodMarkdown = [
+      "## Executive Summary",
+      "- Updated greet and added helper.",
+      "",
+      "```js file:src/greet.mjs",
+      "export const greet = () => 'new';",
+      "```",
+      "",
+      "```js file:src/extra.mjs",
+      "export const extra = 42;",
+      "```",
+    ].join("\n");
+
+    const digest = materializeAndAuditOutput({
+      paths,
+      taskId: "ts-test-apply",
+      goal: "Update greet and add extra",
+      taskType: "code",
+      requestedMode: "auto",
+      actualMode: "task",
+      askResult: {
+        accountId: "pro_a",
+        conversationId: "conv-apply",
+        conversationUrl: "https://gemini.google.com/app/conv-apply",
+        mode: "task",
+        text: goodMarkdown,
+        markdownSource: "clipboard_hook",
+        media: [],
+        durationMs: 5000,
+      },
+      extractFiles: true,
+    });
+    assert.equal(digest.audit.passed, true);
+
+    // 1. Dry-run must NOT mutate workspace
+    const dryRes = applyStagedFiles({
+      paths,
+      taskId: "ts-test-apply",
+      workspaceRoot: ws,
+      dryRun: true,
+    });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.appliedCount, 0);
+    assert.ok(dryRes.diffPatchPath && fs.existsSync(dryRes.diffPatchPath));
+    assert.equal(fs.readFileSync(path.join(ws, "src", "greet.mjs"), "utf8"), "export const greet = () => 'old';\n");
+    assert.equal(fs.existsSync(path.join(ws, "src", "extra.mjs")), false);
+
+    // 2. Failing verifyCmd triggers automatic rollback of both modified & newly created files
+    const failApply = applyStagedFiles({
+      paths,
+      taskId: "ts-test-apply",
+      workspaceRoot: ws,
+      dryRun: false,
+      verifyCmd: "node -e \"process.exit(1)\"",
+      rollbackOnVerifyFail: true,
+    });
+    assert.equal(failApply.rolledBack, true);
+    assert.equal(failApply.verify?.passed, false);
+    assert.equal(fs.readFileSync(path.join(ws, "src", "greet.mjs"), "utf8"), "export const greet = () => 'old';\n");
+    assert.equal(fs.existsSync(path.join(ws, "src", "extra.mjs")), false);
+
+    // 3. Passing verifyCmd commits atomically; manual rollback restores originals cleanly
+    const okApply = applyStagedFiles({
+      paths,
+      taskId: "ts-test-apply",
+      workspaceRoot: ws,
+      dryRun: false,
+      verifyCmd: "node --check src/greet.mjs",
+      rollbackOnVerifyFail: true,
+    });
+    assert.equal(okApply.rolledBack, undefined);
+    assert.equal(okApply.verify?.passed, true);
+    assert.equal(okApply.appliedCount, 2);
+    assert.equal(fs.readFileSync(path.join(ws, "src", "greet.mjs"), "utf8"), "export const greet = () => 'new';\n");
+    assert.equal(fs.readFileSync(path.join(ws, "src", "extra.mjs"), "utf8"), "export const extra = 42;\n");
+
+    const manualRollback = applyStagedFiles({
+      paths,
+      taskId: "ts-test-apply",
+      workspaceRoot: ws,
+      rollback: true,
+    });
+    assert.equal(manualRollback.rolledBack, true);
+    assert.equal(fs.readFileSync(path.join(ws, "src", "greet.mjs"), "utf8"), "export const greet = () => 'old';\n");
+    assert.equal(fs.existsSync(path.join(ws, "src", "extra.mjs")), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("tokensave: smart task vs chat routing, mode='task' cooldown isolation, and compact daemon task API", async () => {
+  // Smart routing: code/analyze/draft -> task; summarize/transform -> chat; research -> deep_research (or task with files)
+  assert.equal(resolveTokenSaveRoute({ taskType: "code", requestedMode: "auto" }).primaryMode, "task");
+  assert.equal(resolveTokenSaveRoute({ taskType: "analyze", requestedMode: "auto" }).primaryMode, "task");
+  assert.equal(resolveTokenSaveRoute({ taskType: "summarize", requestedMode: "auto" }).primaryMode, "chat");
+  assert.equal(resolveTokenSaveRoute({ taskType: "transform", requestedMode: "auto" }).primaryMode, "chat");
+  assert.equal(resolveTokenSaveRoute({ taskType: "research", requestedMode: "auto", hasContextFiles: false }).primaryMode, "deep_research");
+  assert.equal(resolveTokenSaveRoute({ taskType: "research", requestedMode: "auto", hasContextFiles: true }).primaryMode, "task");
+  assert.equal(resolveTokenSaveRoute({ taskType: "code", requestedMode: "task" }).fallbackToChatAllowed, false);
+
+  const prompt = buildTokenSavePrompt({ goal: "Refactor parser", taskType: "code", extractFiles: true });
+  assert.ok(prompt.includes("## Executive Summary"));
+  assert.ok(prompt.includes("file:<relative/path>"));
+
+  const tmp = createTempToolRoot();
+  const running = await startDaemon(tmp);
+  try {
+    const store = new StateStore(buildPaths(tmp));
+    const hugeBody = "LONG_REPORT_LINE\n".repeat(1500);
+    await store.mutate((draft) => {
+      draft.tasks["ts-compact-1"] = {
+        id: "ts-compact-1",
+        type: "tokensave",
+        accountId: "default",
+        status: "completed",
+        prompt: "Summarize repo",
+        mode: "chat",
+        result: {
+          accountId: "default",
+          conversationId: "c1",
+          conversationUrl: "https://gemini.google.com/app/c1",
+          mode: "chat",
+          text: hugeBody,
+          markdownSource: "clipboard_hook",
+          media: [],
+          durationMs: 4000,
+        },
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    const compact = formatCompactTaskRecord(store.getSnapshot().tasks["ts-compact-1"]);
+    assert.equal("result" in compact, false);
+    assert.ok(JSON.stringify(compact).length < 1500);
+
+    // Daemon /api/tokensave/run rejects empty goal with 400
+    const badRun = await fetch(`http://${running.host}:${running.port}/api/tokensave/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bridge-token": running.token },
+      body: JSON.stringify({ goal: "   " }),
+    });
+    assert.equal(badRun.status, 400);
+
+    // Daemon /api/tokensave/apply validates inputs with 400
+    const badApply = await fetch(`http://${running.host}:${running.port}/api/tokensave/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bridge-token": running.token },
+      body: JSON.stringify({ taskId: "missing-task", workspaceRoot: tmp }),
+    });
+    assert.equal(badApply.status, 400);
+  } finally {
+    await running.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

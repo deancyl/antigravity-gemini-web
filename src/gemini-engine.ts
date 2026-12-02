@@ -573,8 +573,59 @@ export class GeminiEngine {
     selectors: SelectorsConfig,
     mode: InteractionMode,
     taskId: string,
+    options: { isContinuedConversation?: boolean } = {},
   ): Promise<void> {
     if (mode === "chat") return;
+    if (mode === "task") {
+      const activeIndicators =
+        selectors.taskActiveIndicators && selectors.taskActiveIndicators.length > 0
+          ? selectors.taskActiveIndicators
+          : [
+              "button.gem-segmented-button-action[aria-pressed='true']:has-text('Task')",
+              "button.gem-segmented-button-action[aria-pressed='true']:has-text('任务')",
+              "remy-plan-pill",
+              "spark-thinking-steps",
+            ];
+      const alreadyTask = await findFirstVisible(page, activeIndicators, 500);
+      if (alreadyTask) {
+        await this.dismissOnboardingModal(page);
+        await this.dismissOverlays(page);
+        return;
+      }
+      const taskChipSelectors = selectors.modeChips.task ?? [
+        "button.gem-segmented-button-action:has-text('Task')",
+        "button[role='tab']:has-text('Task')",
+        "button.gem-segmented-button-action:has-text('任务')",
+      ];
+      const taskBtn = await findFirstVisible(page, taskChipSelectors, 2500);
+      if (!taskBtn) {
+        // In continued Task conversations (/app/<id>), Gemini hides the Chat|Task segmented toggle once locked.
+        if (options.isContinuedConversation) {
+          return;
+        }
+        const diag = await this.captureDiagnostics(page, taskId, "mode_task_missing");
+        throw new BridgeError(
+          "MODE_NOT_FOUND",
+          `当前账号页面未找到 "task" 模式切换入口（可能是账号权限不支持、当前页面结构变更或未处于新建对话页）。`,
+          { mode, ...diag },
+        );
+      }
+      const isDisabled =
+        (await taskBtn.locator.getAttribute("aria-disabled").catch(() => null)) === "true" ||
+        (await taskBtn.locator.isDisabled().catch(() => false));
+      if (isDisabled) {
+        throw new BridgeError(
+          "QUOTA_EXCEEDED",
+          `当前账号的 "task" 模式按钮处于禁用/灰显状态，可能已达额度上限。`,
+          { mode },
+        );
+      }
+      await taskBtn.locator.click();
+      await sleep(700);
+      await this.dismissOnboardingModal(page);
+      await this.dismissOverlays(page);
+      return;
+    }
     // In continued conversations, Gemini keeps the active mode chip mounted in the composer (e.g. "Images" / "Videos")
     if (mode === "image") {
       const alreadyActive = await findFirstVisible(
@@ -848,11 +899,20 @@ export class GeminiEngine {
             ],
             300,
           )) !== null;
-        const textLen = (await latest.locator.innerText().catch(() => "")).trim().length;
+        const rawText = (await latest.locator.innerText().catch(() => "")).trim();
+        const textLen = rawText.length;
+        const isTaskTransitional =
+          mode === "task" &&
+          !hasCopyBtn &&
+          textLen < 160 &&
+          /^(thinking it through|working on it|planning|creating plan|正在思考|正在规划)/i.test(
+            rawText,
+          );
 
         const mediaReady = await this.checkMediaReadiness(page, latest.locator, selectors, mode);
 
         if (
+          !isTaskTransitional &&
           (hasCopyBtn || hasMediaAction) &&
           mediaReady &&
           (textLen > 0 || mode === "image" || mode === "video")
@@ -866,7 +926,7 @@ export class GeminiEngine {
           if (stableTicks >= 2 || (sawGenerating && stableTicks >= 1)) {
             return { latestResponse: latest.locator, quotaWarning };
           }
-        } else if (sawGenerating && textLen > 0 && mediaReady) {
+        } else if (!isTaskTransitional && sawGenerating && textLen > 0 && mediaReady) {
           if (textLen === lastTextLen) {
             stableTicks += 1;
           } else {
@@ -1079,11 +1139,17 @@ export class GeminiEngine {
         await download.saveAs(targetPath);
         if (fs.existsSync(targetPath)) {
           const stat = fs.statSync(targetPath);
-          if (stat.size >= 1024) {
+          const minSize = kind === "file" ? 1 : 1024;
+          if (stat.size >= minSize) {
             assets.push({
               kind,
               localPath: targetPath,
-              mimeType: kind === "video" ? "video/mp4" : `image/${ext.replace(".", "")}`,
+              mimeType:
+                kind === "video"
+                  ? "video/mp4"
+                  : kind === "file"
+                    ? "application/octet-stream"
+                    : `image/${ext.replace(".", "")}`,
               sizeBytes: stat.size,
               sourceUrl: download.url() || "gemini-download-button",
             });
@@ -1545,7 +1611,9 @@ export class GeminiEngine {
         }
       }
 
-      await this.selectModeOnPage(page, selectors, mode, taskId);
+      await this.selectModeOnPage(page, selectors, mode, taskId, {
+        isContinuedConversation: Boolean(options.conversationId),
+      });
 
       if (options.files && options.files.length > 0) {
         await this.uploadFilesOnPage(page, selectors, options.files, taskId);
@@ -1558,7 +1626,7 @@ export class GeminiEngine {
 
       const effectiveTimeout =
         options.timeoutMs ??
-        (mode === "video" || mode === "deep_research"
+        (mode === "video" || mode === "deep_research" || mode === "task"
           ? this.config.longTaskTimeoutMs
           : mode === "image"
             ? this.config.mediaWaitTimeoutMs
@@ -1575,7 +1643,9 @@ export class GeminiEngine {
 
       const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors);
       const canvasText =
-        mode === "canvas" ? await this.extractCanvasContent(page, selectors) : undefined;
+        mode === "canvas" || mode === "task"
+          ? await this.extractCanvasContent(page, selectors)
+          : undefined;
       const media = await this.downloadMediaAssets(page, latestResponse, selectors, taskId);
 
       // Detect hard quota refusal (no media produced in image/video, or explicit quota refusal text)
@@ -1609,6 +1679,10 @@ export class GeminiEngine {
           createdAt: draft.conversations[conversationId]?.createdAt ?? now,
           updatedAt: now,
         };
+        const acc = draft.accounts[session.accountId];
+        if (acc && Array.isArray(acc.lastAvailableModes) && !acc.lastAvailableModes.includes(mode)) {
+          acc.lastAvailableModes.push(mode);
+        }
       });
 
       appendLog(

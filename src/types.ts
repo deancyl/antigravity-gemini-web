@@ -1,6 +1,15 @@
 export type WindowMode = "minimized" | "normal" | "headless";
 export type BrowserPreference = "chrome" | "edge";
-export type InteractionMode = "chat" | "deep_research" | "canvas" | "image" | "video";
+export type InteractionMode = "chat" | "task" | "deep_research" | "canvas" | "image" | "video";
+export type TokenSaveTaskType =
+  | "code"
+  | "analyze"
+  | "draft"
+  | "summarize"
+  | "transform"
+  | "research"
+  | "general";
+export type TokenSaveModePreference = "auto" | "task" | "chat" | "deep_research" | "canvas";
 export type RoutingPolicy = "pro_first" | "free_first";
 export type AccountTier = "pro" | "free" | "unknown";
 
@@ -87,6 +96,7 @@ export interface SelectorsConfig {
   uploadFileOption: string[];
   fileInput: string[];
   modeChips: Record<Exclude<InteractionMode, "chat">, string[]>;
+  taskActiveIndicators?: string[];
   deepResearchConfirmButton: string[];
   responseContainers: string[];
   copyResponseButton: string[];
@@ -161,9 +171,115 @@ export interface AskResult {
   durationMs: number;
 }
 
+export interface TokenSaveBundleReport {
+  uploadFiles: string[];
+  bundleFilePath?: string;
+  bundledFiles: Array<{ path: string; bytes: number; lines: number; truncated?: boolean }>;
+  directFiles: Array<{ path: string; bytes: number }>;
+  skippedFiles: Array<{ path: string; reason: string }>;
+  totalInputBytes: number;
+  estimatedInputTokensOffloaded: number;
+}
+
+export interface TokenSaveHeading {
+  level: number;
+  title: string;
+  line: number;
+}
+
+export interface TokenSaveAuditIssue {
+  severity: "error" | "warn";
+  code: string;
+  file?: string;
+  message: string;
+}
+
+export interface TokenSaveAuditResult {
+  passed: boolean;
+  issues: TokenSaveAuditIssue[];
+  checkedFiles: number;
+}
+
+export interface TokenSaveLedger {
+  estimated: true;
+  offloadedInputTokensEst: number;
+  offloadedOutputTokensEst: number;
+  agyControlPlaneTokensEst: number;
+  netAgyTokensSavedEst: number;
+  roiRatio: number;
+  belowBreakEven: boolean;
+}
+
+export interface TokenSaveStagedFile {
+  relativePath: string;
+  stagedPath: string;
+  bytes: number;
+  lines: number;
+  language?: string;
+}
+
+export interface TokenSaveDigest {
+  taskId: string;
+  taskType: TokenSaveTaskType;
+  accountId: string;
+  conversationId: string;
+  conversationUrl: string;
+  requestedMode: TokenSaveModePreference;
+  actualMode: InteractionMode;
+  modeFallback?: { requested: InteractionMode; actual: InteractionMode; reason: string };
+  modelActive?: string;
+  savedReportPath: string;
+  summary: string;
+  headings: TokenSaveHeading[];
+  reportChars: number;
+  reportLines: number;
+  bundle?: {
+    bundledCount: number;
+    directCount: number;
+    skippedCount: number;
+    skippedFiles: Array<{ path: string; reason: string }>;
+    bundleFilePath?: string;
+  };
+  stagedDir?: string;
+  stagedFiles: TokenSaveStagedFile[];
+  media: MediaAsset[];
+  audit: TokenSaveAuditResult;
+  tokenLedger: TokenSaveLedger;
+  quotaWarning?: string;
+  failoverHistory?: Array<{ fromAccount: string; toAccount: string; reason: string }>;
+  durationMs: number;
+}
+
+export interface TokenSaveDiffEntry {
+  relativePath: string;
+  targetPath: string;
+  action: "create" | "modify" | "unchanged";
+  addedLines: number;
+  removedLines: number;
+  warnings: string[];
+}
+
+export interface TokenSaveApplyResult {
+  taskId: string;
+  dryRun: boolean;
+  rolledBack?: boolean;
+  workspaceRoot: string;
+  diffPatchPath?: string;
+  backupDir?: string;
+  files: TokenSaveDiffEntry[];
+  appliedCount: number;
+  audit: TokenSaveAuditResult;
+  verify?: {
+    command: string;
+    exitCode: number;
+    passed: boolean;
+    outputTail: string;
+  };
+}
+
 export interface TaskRecord {
   id: string;
-  type: "ask" | "deep_research" | "image" | "video";
+  type: "ask" | "deep_research" | "image" | "video" | "task" | "tokensave";
   accountId: string;
   status: TaskStatus;
   prompt: string;
@@ -175,6 +291,7 @@ export interface TaskRecord {
   conversationUrl?: string;
   researchPlan?: string;
   result?: AskResult;
+  tokenSave?: TokenSaveDigest;
   error?: {
     code: string;
     message: string;

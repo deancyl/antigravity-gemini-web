@@ -15,14 +15,26 @@ import {
   appendLog,
   buildPaths,
   loadConfig,
+  resolveOutputDir,
   sanitizeSegment,
   StateStore,
 } from "./storage.js";
 import {
+  applyStagedFiles,
+  buildTokenSavePrompt,
+  formatCompactTaskRecord,
+  materializeAndAuditOutput,
+  prepareContextUpload,
+  resolveTokenSaveRoute,
+} from "./tokensave.js";
+import {
   AskOptions,
+  AskResult,
   BridgeError,
   InteractionMode,
   TaskRecord,
+  TokenSaveModePreference,
+  TokenSaveTaskType,
 } from "./types.js";
 
 function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -338,7 +350,13 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         const taskId = `task-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
         const now = new Date().toISOString();
         const taskType: TaskRecord["type"] =
-          mode === "image" ? "image" : mode === "video" ? "video" : "ask";
+          mode === "image"
+            ? "image"
+            : mode === "video"
+              ? "video"
+              : mode === "task"
+                ? "task"
+                : "ask";
 
         const record: TaskRecord = {
           id: taskId,
@@ -511,11 +529,340 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/tokensave/run") {
+        const body = await readJsonBody(req);
+        if (typeof body.goal !== "string" || !body.goal.trim()) {
+          throw new BridgeError("INVALID_INPUT", "goal 不能为空");
+        }
+        const goal = body.goal.trim();
+        const validTaskTypes: TokenSaveTaskType[] = [
+          "code",
+          "analyze",
+          "draft",
+          "summarize",
+          "transform",
+          "research",
+          "general",
+        ];
+        const taskType: TokenSaveTaskType =
+          typeof body.taskType === "string" &&
+          validTaskTypes.includes(body.taskType as TokenSaveTaskType)
+            ? (body.taskType as TokenSaveTaskType)
+            : "general";
+        const validModes: TokenSaveModePreference[] = [
+          "auto",
+          "task",
+          "chat",
+          "deep_research",
+          "canvas",
+        ];
+        const requestedMode: TokenSaveModePreference =
+          typeof body.mode === "string" &&
+          validModes.includes(body.mode as TokenSaveModePreference)
+            ? (body.mode as TokenSaveModePreference)
+            : "auto";
+        const explicitAccount =
+          typeof body.account === "string" && body.account.trim()
+            ? sanitizeSegment(body.account, "account")
+            : undefined;
+        const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+        const conversationId =
+          typeof body.conversationId === "string" && body.conversationId.trim()
+            ? body.conversationId.trim()
+            : undefined;
+        const allowParallel = body.allowParallel === true;
+        const extractFiles = body.extractFiles === true;
+        const responseMode = body.responseMode === "full" ? "full" : "compact";
+        const outputPath =
+          typeof body.outputPath === "string" && body.outputPath.trim()
+            ? body.outputPath.trim()
+            : undefined;
+        const maxBundleKb =
+          typeof body.maxBundleKb === "number" && Number.isFinite(body.maxBundleKb)
+            ? body.maxBundleKb
+            : 512;
+        const maxSummaryChars =
+          typeof body.maxSummaryChars === "number" && Number.isFinite(body.maxSummaryChars)
+            ? Math.min(3000, Math.max(200, body.maxSummaryChars))
+            : 1000;
+        const contextPaths = Array.isArray(body.contextPaths)
+          ? body.contextPaths.map(String).filter(Boolean)
+          : [];
+        const excludeGlobs = Array.isArray(body.excludeGlobs)
+          ? body.excludeGlobs.map(String).filter(Boolean)
+          : [];
+        const isAsync = body.async === true;
+        const waitMs =
+          typeof body.waitMs === "number" && Number.isFinite(body.waitMs)
+            ? Math.min(150_000, Math.max(0, body.waitMs))
+            : 90_000;
+
+        const taskId = `ts-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+        const outDir = resolveOutputDir(paths, taskId);
+        const bundle =
+          contextPaths.length > 0
+            ? prepareContextUpload({ contextPaths, excludeGlobs, maxBundleKb, outDir })
+            : undefined;
+
+        const routePlan = resolveTokenSaveRoute({
+          taskType,
+          requestedMode,
+          hasContextFiles: Boolean(bundle && bundle.uploadFiles.length > 0),
+        });
+        const allowFallbackToChat =
+          routePlan.fallbackToChatAllowed || body.allowFallbackToChat === true;
+
+        const wrappedPrompt = buildTokenSavePrompt({
+          goal,
+          taskType,
+          extractFiles,
+          bundle,
+        });
+
+        const snap = store.getSnapshot();
+        let previewAccount = explicitAccount || snap.defaultAccount || config.defaultAccount;
+        try {
+          const preview = resolveAccountCandidates(snap, config, {
+            explicitAccount,
+            mode: routePlan.primaryMode,
+            model,
+            conversationId,
+            allowParallel,
+            busyAccounts: guard.getBusyAccounts(),
+          });
+          previewAccount = preview.candidates[0] || previewAccount;
+        } catch {
+          // Will be handled (or cleanly fall back to chat) inside execution
+        }
+
+        const now = new Date().toISOString();
+        const record: TaskRecord = {
+          id: taskId,
+          type: "tokensave",
+          accountId: previewAccount,
+          status: "queued",
+          prompt: goal,
+          model,
+          mode: routePlan.primaryMode,
+          files: bundle?.uploadFiles,
+          conversationId,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await store.mutate((draft) => {
+          draft.tasks[taskId] = record;
+        });
+
+        const executionPromise = (async () => {
+          await store.mutate((draft) => {
+            if (draft.tasks[taskId]) {
+              draft.tasks[taskId].status = "running";
+              draft.tasks[taskId].updatedAt = new Date().toISOString();
+            }
+          });
+
+          let actualMode: InteractionMode = routePlan.primaryMode;
+          let modeFallback: { requested: InteractionMode; actual: InteractionMode; reason: string } | undefined;
+
+          const runWithMode = async (m: InteractionMode): Promise<AskResult> => {
+            if (m === "deep_research") {
+              const dr = await engine.startDeepResearchPlan({
+                account: explicitAccount,
+                topic: wrappedPrompt,
+                model,
+                autoStart: true,
+                allowParallel,
+                taskId,
+              });
+              if (!dr.completedResult) {
+                throw new BridgeError("INTERNAL_ERROR", "Deep Research 未返回最终报告结果");
+              }
+              return dr.completedResult;
+            }
+            return engine.ask({
+              account: explicitAccount,
+              prompt: wrappedPrompt,
+              model,
+              mode: m,
+              files: bundle?.uploadFiles,
+              conversationId,
+              allowParallel,
+              taskId,
+            });
+          };
+
+          let askResult: AskResult;
+          try {
+            askResult = await runWithMode(actualMode);
+          } catch (err) {
+            const canFallback =
+              actualMode !== "chat" &&
+              allowFallbackToChat &&
+              err instanceof BridgeError &&
+              (err.code === "MODE_NOT_FOUND" ||
+                err.code === "ALL_ACCOUNTS_QUOTA_EXCEEDED" ||
+                err.code === "QUOTA_EXCEEDED");
+            if (!canFallback) {
+              throw err;
+            }
+            modeFallback = {
+              requested: actualMode,
+              actual: "chat",
+              reason: err.message,
+            };
+            appendLog(
+              paths,
+              "WARN",
+              `TokenSave task=${taskId} mode=${actualMode} unavailable (${err.code}); falling back to chat`,
+            );
+            actualMode = "chat";
+            askResult = await runWithMode("chat");
+          }
+
+          const digest = materializeAndAuditOutput({
+            paths,
+            taskId,
+            goal,
+            taskType,
+            requestedMode,
+            actualMode,
+            modeFallback,
+            askResult,
+            bundle,
+            outputPath,
+            extractFiles,
+            maxSummaryChars,
+          });
+
+          await store.mutate((draft) => {
+            const t = draft.tasks[taskId];
+            if (t) {
+              t.accountId = askResult.accountId;
+              t.mode = actualMode;
+              t.status = "completed";
+              t.conversationId = askResult.conversationId;
+              t.conversationUrl = askResult.conversationUrl;
+              t.result = askResult;
+              t.tokenSave = digest;
+              t.updatedAt = new Date().toISOString();
+            }
+          });
+        })().catch(async (err) => {
+          const code = err instanceof BridgeError ? err.code : "INTERNAL_ERROR";
+          const message = err instanceof Error ? err.message : String(err);
+          const details = err instanceof BridgeError ? err.details : undefined;
+          appendLog(paths, "ERROR", `TokenSave task ${taskId} failed [${code}]: ${message}`);
+          await store.mutate((draft) => {
+            const task = draft.tasks[taskId];
+            if (task) {
+              task.status = code === "NEED_AUTH" ? "need_auth" : "failed";
+              task.error = { code, message, details };
+              task.updatedAt = new Date().toISOString();
+            }
+          });
+        });
+
+        if (isAsync || waitMs <= 0) {
+          sendJson(res, 202, {
+            ok: true,
+            status: "queued",
+            taskId,
+            plannedMode: routePlan.primaryMode,
+            routeReason: routePlan.reason,
+            ...(bundle
+              ? {
+                  bundlePreview: {
+                    bundledCount: bundle.bundledFiles.length,
+                    directCount: bundle.directFiles.length,
+                    skippedCount: bundle.skippedFiles.length,
+                    estimatedInputTokensOffloaded: bundle.estimatedInputTokensOffloaded,
+                  },
+                }
+              : {}),
+            hint: "任务已在后台排队执行，请稍后调用 gemini_web_get_task_status(task_id) 获取精简结果。",
+          });
+          return;
+        }
+
+        let timedOut = false;
+        await Promise.race([
+          executionPromise,
+          new Promise<void>((resolve) => {
+            setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, waitMs);
+          }),
+        ]);
+
+        const currentTask = store.getSnapshot().tasks[taskId];
+        if (timedOut || !currentTask || currentTask.status === "queued" || currentTask.status === "running") {
+          sendJson(res, 202, {
+            ok: true,
+            status: currentTask?.status ?? "running",
+            taskId,
+            plannedMode: routePlan.primaryMode,
+            hint: `任务已超过 ${Math.round(waitMs / 1000)}s 仍在后台持续运行（未中断），请等待 30~60 秒后调用 gemini_web_get_task_status(task_id="${taskId}") 获取精简结果。`,
+          });
+          return;
+        }
+
+        if (currentTask.status === "completed" && currentTask.tokenSave) {
+          sendJson(res, 200, {
+            ok: true,
+            status: "completed",
+            taskId,
+            tokenSave: currentTask.tokenSave,
+            ...(responseMode === "full" && currentTask.result
+              ? { fullText: currentTask.result.text }
+              : {}),
+          });
+          return;
+        }
+
+        sendJson(res, currentTask.status === "need_auth" ? 401 : 500, {
+          ok: false,
+          taskId,
+          status: currentTask.status,
+          error: currentTask.error ?? {
+            code: "INTERNAL_ERROR",
+            message: "TokenSave 任务执行失败",
+          },
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/apply") {
+        const body = await readJsonBody(req);
+        if (typeof body.taskId !== "string" || !body.taskId.trim()) {
+          throw new BridgeError("INVALID_INPUT", "taskId 不能为空");
+        }
+        if (typeof body.workspaceRoot !== "string" || !body.workspaceRoot.trim()) {
+          throw new BridgeError("INVALID_INPUT", "workspaceRoot 不能为空");
+        }
+        const applyRes = applyStagedFiles({
+          paths,
+          taskId: body.taskId.trim(),
+          workspaceRoot: body.workspaceRoot.trim(),
+          files: Array.isArray(body.files) ? body.files.map(String).filter(Boolean) : undefined,
+          dryRun: body.dryRun !== false,
+          force: body.force === true,
+          verifyCmd: typeof body.verifyCmd === "string" ? body.verifyCmd : undefined,
+          rollbackOnVerifyFail: body.rollbackOnVerifyFail !== false,
+          rollback: body.rollback === true,
+        });
+        sendJson(res, 200, { ok: true, ...applyRes });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/tasks") {
         const snap = store.getSnapshot();
+        const compactList = urlObj.searchParams.get("compact") === "true";
         const tasks = Object.values(snap.tasks)
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-          .slice(0, 50);
+          .slice(0, 50)
+          .map((t) => (compactList || t.type === "tokensave" ? formatCompactTaskRecord(t) : t));
         sendJson(res, 200, { ok: true, tasks });
         return;
       }
@@ -528,7 +875,15 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           sendJson(res, 404, { ok: false, error: { code: "INVALID_INPUT", message: `任务不存在: ${taskId}` } });
           return;
         }
-        sendJson(res, 200, { ok: true, task });
+        const compactParam = urlObj.searchParams.get("compact");
+        const useCompact =
+          compactParam === "true" ||
+          compactParam === "1" ||
+          (compactParam !== "false" && compactParam !== "0" && task.type === "tokensave");
+        sendJson(res, 200, {
+          ok: true,
+          task: useCompact ? formatCompactTaskRecord(task) : task,
+        });
         return;
       }
 

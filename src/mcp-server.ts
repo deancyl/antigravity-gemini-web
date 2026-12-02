@@ -167,9 +167,9 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
       account: z.string().optional().describe("账号标识，留空使用默认账号"),
       model: z.string().optional().describe("目标模型名称或关键词（如 Flash、Pro、Thinking）"),
       mode: z
-        .enum(["chat", "canvas", "image", "video"])
+        .enum(["chat", "task", "canvas", "image", "video"])
         .optional()
-        .describe("任务模式，默认 chat；视频或长时间生成建议改用 gemini_web_start_task 异步执行"),
+        .describe("任务模式，默认 chat；复杂多步任务可用 task；视频或长时间生成建议改用 gemini_web_start_task 异步执行"),
       gem: z.string().optional().describe("Gem 名称或完整 https://gemini.google.com/gem/... URL"),
       files: z.array(z.string()).optional().describe("待上传的本地文件绝对路径列表"),
       conversation_id: z
@@ -219,9 +219,9 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
       account: z.string().optional().describe("账号标识"),
       model: z.string().optional().describe("目标模型名称或关键词"),
       mode: z
-        .enum(["chat", "canvas", "image", "video"])
+        .enum(["chat", "task", "canvas", "image", "video"])
         .optional()
-        .describe("任务模式（如 image / video / canvas / chat）"),
+        .describe("任务模式（如 task / image / video / canvas / chat）"),
       gem: z.string().optional().describe("Gem 名称或 URL"),
       files: z.array(z.string()).optional().describe("本地上传文件路径列表"),
       conversation_id: z.string().optional().describe("可选历史对话 ID/URL"),
@@ -310,14 +310,191 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
   );
 
   server.tool(
+    "gemini_web_tokensave_run",
+    "省 Token 外包执行器（/gemini-web-tokensave 核心工具）：由本地守护进程零 AGY Token 打包脱敏 context_paths 上传至 Gemini 网页端（按任务类型自动路由至 Task / Chat / Deep Research 模式），将完整长文/代码原子落盘并执行机械质检，仅向 AGY 回传精简摘要、目录行号、落盘路径与真实净省 Token 账本。默认混合等待 90s（中短任务 1 次直出，超长任务自动转后台不超时）。",
+    {
+      goal: z.string().min(1).describe("简洁明确的任务目标与要求"),
+      task_type: z
+        .enum(["code", "analyze", "draft", "summarize", "transform", "research", "general"])
+        .optional()
+        .describe("任务类型（默认 general）：code/analyze/draft 默认走 Task 模式；summarize/transform 默认走极速 Chat 模式；research 走 Deep Research/Task"),
+      context_paths: z
+        .array(z.string())
+        .optional()
+        .describe("需上传给 Gemini 网页端的本地文件或目录路径列表（由 Daemon 零 AGY Token 脱敏打包/直传，AGY 无需预读）"),
+      exclude_globs: z
+        .array(z.string())
+        .optional()
+        .describe("可选排除路径通配符（如 *.test.ts、docs/archive/**）"),
+      max_bundle_kb: z
+        .number()
+        .int()
+        .min(16)
+        .max(2048)
+        .optional()
+        .describe("文本/代码打包上限（KB，默认 512，上限 2048）"),
+      output_path: z
+        .string()
+        .optional()
+        .describe("可选完整报告落盘路径；留空默认保存至 data/outputs/<task_id>/report.md"),
+      extract_files: z
+        .boolean()
+        .optional()
+        .describe("代码任务设为 true 时，自动将回复中的 `file:<relpath>` 代码块提取到隔离暂存区 staged/ 并跑机械质检，供 gemini_web_tokensave_apply 零输出 Token 审校合入（默认 false）"),
+      mode: z
+        .enum(["auto", "task", "chat", "deep_research", "canvas"])
+        .optional()
+        .describe("执行模式，默认 auto（按 task_type 智能分层路由并在 task 全冷却时透明降级至 chat）；显式指定 task 则严格锁定"),
+      allow_fallback_to_chat: z
+        .boolean()
+        .optional()
+        .describe("当显式指定 mode=task 且所有账号无 task 能力或全冷却时，是否允许降级到 chat 模式（默认 false）"),
+      response_mode: z
+        .enum(["compact", "full"])
+        .optional()
+        .describe("返回给 AGY 的详细度：默认 compact（极简摘要+目录+落盘路径，强省 Token）；仅确有需要时设 full"),
+      max_summary_chars: z
+        .number()
+        .int()
+        .min(200)
+        .max(3000)
+        .optional()
+        .describe("精简摘要最大字符数（默认 1000）"),
+      model: z.string().optional().describe("可选模型关键词（如 Deeper analysis、Everyday help、Auto）"),
+      account: z.string().optional().describe("可选指定账号标识"),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("历史对话 ID/URL，用于多轮省 Token 续聊（保留云端上下文与文件，无需重传）"),
+      allow_parallel: z
+        .boolean()
+        .optional()
+        .describe("默认 false（严格单线程）；仅任务完全独立时设 true"),
+      async: z
+        .boolean()
+        .optional()
+        .describe("设为 true 立即返回 taskId 在后台运行；默认 false（混合等待 wait_ms 后未完自动转后台）"),
+      wait_ms: z
+        .number()
+        .int()
+        .min(0)
+        .max(150000)
+        .optional()
+        .describe("混合同步等待上限毫秒数（默认 90000ms，超时平滑返回 running 状态不丢失）"),
+    },
+    async (args) => {
+      try {
+        const waitMs = args.async ? 0 : (args.wait_ms ?? 90000);
+        return formatResult(
+          await client.request(
+            "POST",
+            "/api/tokensave/run",
+            {
+              goal: args.goal,
+              ...(args.task_type ? { taskType: args.task_type } : {}),
+              ...(args.context_paths ? { contextPaths: args.context_paths } : {}),
+              ...(args.exclude_globs ? { excludeGlobs: args.exclude_globs } : {}),
+              ...(args.max_bundle_kb !== undefined ? { maxBundleKb: args.max_bundle_kb } : {}),
+              ...(args.output_path ? { outputPath: args.output_path } : {}),
+              ...(args.extract_files === true ? { extractFiles: true } : {}),
+              ...(args.mode ? { mode: args.mode } : {}),
+              ...(args.allow_fallback_to_chat === true ? { allowFallbackToChat: true } : {}),
+              ...(args.response_mode ? { responseMode: args.response_mode } : {}),
+              ...(args.max_summary_chars !== undefined ? { maxSummaryChars: args.max_summary_chars } : {}),
+              ...(args.model ? { model: args.model } : {}),
+              ...(args.account ? { account: args.account } : {}),
+              ...(args.conversation_id ? { conversationId: args.conversation_id } : {}),
+              ...(args.allow_parallel === true ? { allowParallel: true } : {}),
+              ...(args.async === true ? { async: true } : {}),
+              waitMs,
+            },
+            waitMs + 30000,
+          ),
+        );
+      } catch (err) {
+        return formatResult({
+          ok: false,
+          error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    },
+  );
+
+  server.tool(
+    "gemini_web_tokensave_apply",
+    "零 AGY 输出 Token 审核与合入工具：针对 gemini_web_tokensave_run(extract_files=true) 生成的暂存区文件，默认 dry_run=true 返回精简差异清单（+行/-行、机械质检告警、diff.patch 路径）；审核通过后设 dry_run=false 由 Daemon 自动备份、原子写入工作区并运行 verify_cmd 验证（失败默认自动回滚），也支持 rollback=true 一键还原。",
+    {
+      task_id: z.string().min(1).describe("gemini_web_tokensave_run 返回的 taskId"),
+      workspace_root: z.string().min(1).describe("目标工作区根目录绝对路径"),
+      dry_run: z
+        .boolean()
+        .optional()
+        .describe("默认 true（仅输出极简差异清单、机械质检告警与 diff.patch，不改写工作区）；审核通过后设 false 执行原子合入"),
+      files: z
+        .array(z.string())
+        .optional()
+        .describe("可选白名单相对路径列表（仅审核/合入指定文件）"),
+      verify_cmd: z
+        .string()
+        .optional()
+        .describe("dry_run=false 时可选合入后立即执行的本地验证命令（如 npm run build && npm test）"),
+      rollback_on_verify_fail: z
+        .boolean()
+        .optional()
+        .describe("verify_cmd 失败时是否自动回滚工作区至备份快照（默认 true）"),
+      force: z
+        .boolean()
+        .optional()
+        .describe("即使存在 error 级质检告警也强制写入（默认 false，强烈不建议开启）"),
+      rollback: z
+        .boolean()
+        .optional()
+        .describe("设为 true 时直接从该任务的 backup/ 快照一键回滚工作区（默认 false）"),
+    },
+    async (args) => {
+      try {
+        return formatResult(
+          await client.request(
+            "POST",
+            "/api/tokensave/apply",
+            {
+              taskId: args.task_id,
+              workspaceRoot: args.workspace_root,
+              dryRun: args.dry_run !== false,
+              ...(args.files ? { files: args.files } : {}),
+              ...(args.verify_cmd ? { verifyCmd: args.verify_cmd } : {}),
+              rollbackOnVerifyFail: args.rollback_on_verify_fail !== false,
+              ...(args.force === true ? { force: true } : {}),
+              ...(args.rollback === true ? { rollback: true } : {}),
+            },
+            90000,
+          ),
+        );
+      } catch (err) {
+        return formatResult({
+          ok: false,
+          error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    },
+  );
+
+  server.tool(
     "gemini_web_get_task_status",
-    "查询后台异步任务的执行状态、研究计划、最终 Markdown 文本及已落盘的图片/视频路径；省略 task_id 时列出最近任务。",
+    "查询后台异步任务的执行状态、研究计划、最终 Markdown 文本或精简摘要（tokensave 任务默认返回极简摘要以防污染 AGY 上下文）；省略 task_id 时列出最近任务。",
     {
       task_id: z.string().optional().describe("任务 ID；留空返回最近 50 条任务列表"),
+      compact: z
+        .boolean()
+        .optional()
+        .describe("是否裁剪长正文仅返回精简摘要（tokensave 任务默认 true；普通任务默认 false）"),
     },
-    async ({ task_id }) => {
+    async ({ task_id, compact }) => {
       try {
-        const apiPath = task_id ? `/api/tasks/${encodeURIComponent(task_id)}` : "/api/tasks";
+        const query = compact === undefined ? "" : `?compact=${compact ? "true" : "false"}`;
+        const apiPath = task_id
+          ? `/api/tasks/${encodeURIComponent(task_id)}${query}`
+          : `/api/tasks${query}`;
         return formatResult(await client.request("GET", apiPath));
       } catch (err) {
         return formatResult({

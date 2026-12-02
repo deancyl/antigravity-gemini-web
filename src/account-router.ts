@@ -25,7 +25,7 @@ export interface RouteDecision {
   skippedCooldowns: Array<{ accountId: string; until: string; reason?: string }>;
 }
 
-const PRO_ONLY_MODES = new Set<InteractionMode>(["video", "deep_research", "canvas"]);
+const PRO_ONLY_MODES = new Set<InteractionMode>(["task", "video", "deep_research", "canvas"]);
 
 export function inferAccountTier(
   availableModes: string[],
@@ -41,6 +41,7 @@ export function inferAccountTier(
     return hasUnlocked ? "pro" : "free";
   }
   if (
+    availableModes.includes("task") ||
     availableModes.includes("video") ||
     availableModes.includes("deep_research") ||
     availableModes.includes("canvas")
@@ -91,7 +92,10 @@ function accountSupportsRequest(
   }
   if (Array.isArray(account.lastAvailableModes) && account.lastAvailableModes.length > 0) {
     if (!account.lastAvailableModes.includes(mode)) {
-      return false;
+      // Allow legacy Pro/unknown snapshots to attempt newly introduced "task" mode before first re-probe
+      if (!(mode === "task" && account.tier !== "free")) {
+        return false;
+      }
     }
   } else if (PRO_ONLY_MODES.has(mode) && account.tier === "free") {
     return false;

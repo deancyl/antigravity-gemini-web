@@ -222,6 +222,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   routingPolicy: "pro_first",
   quotaCooldownMinutes: {
     chat: 30,
+    task: 60,
     image: 60,
     canvas: 60,
     deep_research: 120,
@@ -244,12 +245,22 @@ export const DEFAULT_CONFIG: BridgeConfig = {
 
 export function loadConfig(paths: BridgePaths): BridgeConfig {
   if (!fs.existsSync(paths.configFile)) {
-    return { ...DEFAULT_CONFIG };
+    return {
+      ...DEFAULT_CONFIG,
+      quotaCooldownMinutes: { ...DEFAULT_CONFIG.quotaCooldownMinutes },
+    };
   }
   const parsed = JSON.parse(readTextUtf8Sig(paths.configFile)) as Partial<BridgeConfig>;
+  const safeParsed = parsed && typeof parsed === "object" ? parsed : {};
   return {
     ...DEFAULT_CONFIG,
-    ...(parsed && typeof parsed === "object" ? parsed : {}),
+    ...safeParsed,
+    quotaCooldownMinutes: {
+      ...DEFAULT_CONFIG.quotaCooldownMinutes,
+      ...(safeParsed.quotaCooldownMinutes && typeof safeParsed.quotaCooldownMinutes === "object"
+        ? safeParsed.quotaCooldownMinutes
+        : {}),
+    },
   };
 }
 

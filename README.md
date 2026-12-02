@@ -20,7 +20,7 @@ cd "$HOME/.gemini/config/plugins/gemini-web"
 bash ./install.sh
 ```
 
-After installation, Antigravity automatically discovers `~/.gemini/config/plugins/gemini-web` (its `plugin.json`, `mcp_config.json`, and `skills/gemini-web/SKILL.md`), and the `/gemini-web` skill + `gemini_web_*` MCP tools become available on the next turn.
+After installation, Antigravity automatically discovers `~/.gemini/config/plugins/gemini-web` (its `plugin.json`, `mcp_config.json`, `skills/gemini-web/SKILL.md`, and `skills/gemini-web-tokensave/SKILL.md`), so both `/gemini-web` and `/gemini-web-tokensave` skills + `gemini_web_*` MCP tools become available on the next turn.
 
 > **Prerequisites**: Node.js 20+ and Google Chrome (or Microsoft Edge) installed locally.
 
@@ -39,6 +39,10 @@ After installation, Antigravity automatically discovers `~/.gemini/config/plugin
   - New tasks automatically fail over to the next eligible backup account when a quota limit is hit.
 - **Single-Thread First + 5 Anti-Abuse Guardrails**:
   - Strictly single-threaded by default (`allow_parallel: false`); opt-in idle-first parallelism (`allow_parallel: true`) is capped at `maxGlobalConcurrency: 2`, with global stagger (`2.5s`), per-account spacing (`5s`), sliding-window rate limits, global circuit breaker on security challenges, and 10-minute idle Chrome auto-reclaim.
+- **Token-Saving Offload (`/gemini-web-tokensave`)**:
+  - Uses Gemini Web's native **Task mode** (`code` / `analyze` / `draft`) and fast **Chat mode** (`summarize` / `transform`) to save Antigravity input & output tokens.
+  - Local daemon bundles `context_paths` with automatic secret exclusion (0 AGY read tokens), atomically saves full reports to disk, runs zero-token mechanical QA (lazy-truncation, syntax, refusal checks), and returns only a ~300–500 token digest + honest net token ledger.
+  - `gemini_web_tokensave_apply` provides dry-run diff audit and zero-output-token atomic workspace apply with automatic backup and test-gated rollback.
 - **Lossless Markdown & Full-Size Media Download**:
   - Captures official Markdown via an in-page clipboard hook without touching your OS clipboard.
   - Downloads full-resolution generated images/videos to `data/outputs/<task_id>/` and supports multi-turn continuation via `conversation_id`.
