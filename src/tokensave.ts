@@ -401,9 +401,15 @@ const SECRET_CONTENT_PATTERNS: RegExp[] = [
 ];
 
 const REFUSAL_PATTERNS: RegExp[] = [
-  /^(i'm sorry,?\s+as an ai|as a language model|i cannot help with that)/i,
-  /^(我只是一个文本\s*ai|身为一个语言模型|抱歉，我无法)/,
+  /^(i'm sorry,?\s+as an ai|as a language model|as an ai\b|i cannot help with that|i can't help with that|i cannot assist with|i'm unable to|i do not have access to|i don't have access to|i cannot access your local)/i,
+  /^(我只是一个文本\s*ai|身为一个语言模型|作为人工智能|作为一个\s*ai|抱歉，我无法|很抱歉，我无法|我无法访问您的本地|我无法直接访问)/,
 ];
+
+export function isShortModelRefusal(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length >= 600) return false;
+  return REFUSAL_PATTERNS.some((pat) => pat.test(trimmed));
+}
 
 export function writeTextAtomic(filePath: string, content: string): void {
   ensureDir(path.dirname(filePath));
@@ -842,7 +848,7 @@ export function resolveTokenSaveModelDefaults(options: {
   if (options.actualMode === "chat") {
     // Empirical rule: Gemini Web 4 Neon ("Deeper analysis") stalls indefinitely in <pending-response>
     // when Chat mode uploads attachments (.md/.png). Use Auto for Chat+Attachments unless user explicitly overrides,
-    // and use 4 Neon + High thinking level (or Low under priority="speed") for attachment-free Chat tasks.
+    // and lock 4 Neon + High thinking level by default for attachment-free Chat tasks (0 extra AGY tokens).
     if (options.hasAttachments && !explicitModel) {
       return {
         model: "Auto",
@@ -850,10 +856,7 @@ export function resolveTokenSaveModelDefaults(options: {
       };
     }
     const defaultChatModel = options.config?.tokenSaveDefaultChatModel?.trim() || "Deeper analysis";
-    const defaultChatThinking: ThinkingLevel =
-      priority === "speed"
-        ? "low"
-        : (options.config?.tokenSaveDefaultChatThinkingLevel ?? "high");
+    const defaultChatThinking: ThinkingLevel = options.config?.tokenSaveDefaultChatThinkingLevel ?? "high";
     const resolvedModel = explicitModel ?? defaultChatModel;
     const isNeonTarget = /deeper analysis|neon/i.test(resolvedModel);
     return {
@@ -2678,15 +2681,12 @@ export function materializeAndAuditOutput(options: {
       message: `返回正文过短（${trimmedBody.length} 字符），可能未完成生成或发生异常。`,
     });
   }
-  for (const refPat of REFUSAL_PATTERNS) {
-    if (refPat.test(trimmedBody)) {
-      reportIssues.push({
-        severity: "error",
-        code: "MODEL_REFUSAL",
-        message: "检测到模型拒答话术，请检查提示词或上下文内容。",
-      });
-      break;
-    }
+  if (isShortModelRefusal(trimmedBody)) {
+    reportIssues.push({
+      severity: "error",
+      code: "MODEL_REFUSAL",
+      message: "检测到模型拒答话术，请检查提示词或上下文内容。",
+    });
   }
   const fenceMatches = trimmedBody.match(/^(`{3,}|~{3,})/gm) ?? [];
   if (fenceMatches.length % 2 === 1) {

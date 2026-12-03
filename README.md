@@ -1,4 +1,4 @@
-﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.4.0
+﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.4.1
 
 An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, Pro-first smart routing, quota cooldown failover, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
 

@@ -325,6 +325,57 @@ export function classifyTokenSaveSuite(options: {
     );
   }
 
+  // JIT Constraint Injection & Deterministic Command Template (saves ~70% static SKILL.md tokens without losing safety)
+  const constraints: string[] = [
+    "禁止在 AGY 本地预先 read_file 大文件/源码/多张截图；仅传递路径交由 daemon 打包（0 AGY 输入 Token）。",
+    "返回结果保持 compact 摘要，严禁将 savedReportPath 全文复贴到聊天。",
+  ];
+  if (recommendedSuite === "main") {
+    if (suggestedTaskType === "visual_qa" || ctxSignals.mediaCount >= 2) {
+      constraints.push("VISUAL_QA 红线：严禁主会话 read_file 读取 .png/.jpg 截图；单批 <=10 张直传，只消费 P0/P1/P2 缺陷摘要。");
+    }
+    if (archetype === "office_doc_dd") {
+      constraints.push("Office 批处理解耦：由 Gemini Web 输出 --output-format json (report.json)，本地脚本填入原始模板，再将渲染图交由 visual_qa 验收。");
+    }
+    if (suggestedParams.extract_files === true) {
+      constraints.push("代码落盘门禁：先核查 audit.passed 与 citationAudit.suspects，再 tokensave-apply --dry-run，最后 --apply --verify-cmd 验收。");
+    }
+  } else if (recommendedSuite === "mk1") {
+    constraints.push("MK1 四锚点交接：必须传入 --goal-anchor 锁定不可变目标，并用 --ruled-out 记录已排除假设（仅读 compact transcript.jsonl，严禁读 transcript_full.jsonl）。");
+  } else if (recommendedSuite === "mk2") {
+    constraints.push("MK2 交叉评审：多工具仓库务必传 --git-diff-path <subdir> 避免触发 256KB 截断；核查 gitDiffMeta.truncated 与 citationAudit.suspects。");
+  } else if (recommendedSuite === "goal") {
+    constraints.push("GOAL 五大铁律：必须先 read_file 遵循 gemini-web-tokensave-goal/SKILL.md，严格执行 init -> snapshot -> run -> 本地实测 -> record（含允许路径白名单、防删测试门禁与双因子防停滞）。");
+  }
+
+  let commandTemplate: string | undefined;
+  const ctxFlags = (options.contextPaths ?? [])
+    .slice(0, 6)
+    .map((p) => `--context-path "${p}"`)
+    .join(" ");
+  const priFlag = suggestedParams.priority ? ` --priority ${String(suggestedParams.priority)}` : "";
+  if (recommendedSuite === "main") {
+    const typeFlag = suggestedTaskType ?? "analyze";
+    const zipFlag = suggestedParams.pack_zip === "auto" ? " --pack-zip auto" : "";
+    const fmtFlag = suggestedParams.output_format === "json" ? " --output-format json" : "";
+    const extFlag = suggestedParams.extract_files === true ? " --extract-files" : "";
+    commandTemplate = `node "<plugin_root>/cli.mjs" tokensave-run --task-type ${typeFlag}${zipFlag}${fmtFlag}${extFlag}${priFlag}${ctxFlags ? ` ${ctxFlags}` : ""} --output "<report.md>" --goal '<单行目标>'`;
+  } else if (recommendedSuite === "mk1") {
+    const repoFlag = options.workspaceRoot ? ` --repo "${options.workspaceRoot}"` : "";
+    const cid = options.conversationId ?? "<conversation_id>";
+    commandTemplate = `node "<plugin_root>/cli.mjs" tokensave-handoff --conversation-id "${cid}"${repoFlag} --goal-anchor '<不可变目标>' --output "<PROJECT_HANDOFF.md>"`;
+  } else if (recommendedSuite === "mk2") {
+    const repoFlag = options.workspaceRoot ? `"${options.workspaceRoot}"` : `"<repo_root>"`;
+    const diffPathFlag =
+      options.gitDiffPaths && options.gitDiffPaths.length > 0
+        ? ` --git-diff-path "${options.gitDiffPaths[0]}"`
+        : ` --git-diff-path "<subdir>"`;
+    commandTemplate = `node "<plugin_root>/cli.mjs" tokensave-run --task-type review --git-diff-repo ${repoFlag}${diffPathFlag}${priFlag} --min-diff-lines 100 --output "<review.md>" --goal '<审查焦点>'`;
+  } else if (recommendedSuite === "goal") {
+    const repoFlag = options.workspaceRoot ? `"${options.workspaceRoot}"` : `"<repo_root>"`;
+    commandTemplate = `node "<plugin_root>/cli.mjs" tokensave-goal init --goal '<不可变目标>' --workspace ${repoFlag} --allowed-path "<subdir>" --exit-criteria '<客观验收命令>' --max-rounds 4`;
+  }
+
   return {
     recommendedSuite,
     archetype,
@@ -337,6 +388,8 @@ export function classifyTokenSaveSuite(options: {
     ...(ctxSignals.mediaCount > 0 ? { mediaFileCount: ctxSignals.mediaCount } : {}),
     ...(suggestedTaskType ? { suggestedTaskType } : {}),
     ...(Object.keys(suggestedParams).length > 0 ? { suggestedParams } : {}),
+    constraints,
+    ...(commandTemplate ? { commandTemplate } : {}),
     warnings,
   };
 }

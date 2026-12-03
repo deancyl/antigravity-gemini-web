@@ -55,6 +55,7 @@ import {
   extractMarkdownSection,
   extractSafeZipToStage,
   formatCompactTaskRecord,
+  isShortModelRefusal,
   materializeAndAuditOutput,
   parseUnifiedDiffHunks,
   prepareContextUpload,
@@ -1540,10 +1541,10 @@ test("tokensave: adaptive task vs chat routing matrix, priority knob, and conver
   const explicitOverride = resolveTokenSaveRoute({ taskType: "summarize", requestedMode: "chat", previousConversationMode: "task" });
   assert.equal(explicitOverride.primaryMode, "chat");
 
-  // 7. priority="speed" lowers attachment-free Chat Neon thinking level to "low"
+  // 7. priority="speed" STILL keeps Neon thinkingLevel="high" by default (0 extra AGY tokens)
   const speedChatDef = resolveTokenSaveModelDefaults({ actualMode: "chat", priority: "speed" });
   assert.equal(speedChatDef.model, "Deeper analysis");
-  assert.equal(speedChatDef.thinkingLevel, "low");
+  assert.equal(speedChatDef.thinkingLevel, "high");
 
   // 8. CLI --priority parsing & validation
   const cliPri = cliMod.parseTokensaveRunArgs(["--task-type", "review", "--priority", "quality", "--goal", "deep review"]);
@@ -2920,4 +2921,55 @@ test("cli & daemon: unified --flag=val, tokensave-status --task-id/--wait, harve
     await running.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("tokensave & orchestrator: Chat short refusal detection, high thinking default, and JIT classify injection", () => {
+  // 1. Short refusal detection catches common EN/CN refusals without false-triggering on long reports
+  assert.equal(isShortModelRefusal("I'm sorry, as an AI I cannot access your local files."), true);
+  assert.equal(isShortModelRefusal("I don't have access to your workspace directory."), true);
+  assert.equal(isShortModelRefusal("抱歉，我无法直接访问您的本地文件。"), true);
+  assert.equal(isShortModelRefusal("作为人工智能，我无法执行此操作。"), true);
+  assert.equal(
+    isShortModelRefusal(`I'm sorry, as an AI note...\n${"Detailed valid technical report line.\n".repeat(40)}`),
+    false,
+  );
+
+  // 2. Chat mode keeps high thinking level unless explicitly lowered
+  const explicitLow = resolveTokenSaveModelDefaults({ actualMode: "chat", explicitThinkingLevel: "low" });
+  assert.equal(explicitLow.thinkingLevel, "low");
+  const defaultSpeed = resolveTokenSaveModelDefaults({ actualMode: "chat", priority: "speed" });
+  assert.equal(defaultSpeed.thinkingLevel, "high");
+
+  // 3. JIT Constraint Injection & deterministic commandTemplate in classifyTokenSaveSuite
+  const tmpVis = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-jit-vis-"));
+  try {
+    const p1 = path.join(tmpVis, "a.png");
+    const p2 = path.join(tmpVis, "b.png");
+    fs.writeFileSync(p1, "fake-png", "utf8");
+    fs.writeFileSync(p2, "fake-png", "utf8");
+    const visualPlan = classifyTokenSaveSuite({
+      goal: "帮我验收这 2 张 UI 渲染截图是否穿模",
+      contextPaths: [p1, p2],
+    });
+    assert.equal(visualPlan.recommendedSuite, "main");
+    assert.equal(visualPlan.suggestedTaskType, "visual_qa");
+    assert.ok(visualPlan.constraints?.some((c) => c.includes("VISUAL_QA")));
+    assert.ok(visualPlan.commandTemplate?.includes("--task-type visual_qa"));
+  } finally {
+    fs.rmSync(tmpVis, { recursive: true, force: true });
+  }
+
+  const officePlan = classifyTokenSaveSuite({
+    goal: "把这批尽职调查 Word 模板批量填表生成商户报告",
+  });
+  assert.equal(officePlan.recommendedSuite, "main");
+  assert.ok(officePlan.constraints?.some((c) => c.includes("Office")));
+  assert.ok(officePlan.commandTemplate?.includes("--output-format json"));
+
+  const goalPlan = classifyTokenSaveSuite({
+    goal: "深度排查渲染崩溃 Bug 并修复直至测试全部通过",
+  });
+  assert.equal(goalPlan.recommendedSuite, "goal");
+  assert.ok(goalPlan.constraints?.some((c) => c.includes("gemini-web-tokensave-goal/SKILL.md")));
+  assert.ok(goalPlan.commandTemplate?.includes("tokensave-goal init"));
 });

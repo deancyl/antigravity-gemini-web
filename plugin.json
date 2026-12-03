@@ -2,7 +2,7 @@
   "name": "gemini-web",
   "displayName": "Gemini Web Bridge",
   "description": "Use Gemini web (gemini.google.com) capabilities directly from Antigravity with isolated multi-account Chrome profiles, unified auto router (/gemini-web-tokensave-auto), dual-brain evidence convergence loop (/gemini-web-tokensave-goal), native Task & Chat mode token-saving offload (/gemini-web-tokensave), zero-token local transcript handoff (/gemini-web-tokensave-mk1), dual-quota split & git-diff cross Code Review (/gemini-web-tokensave-mk2), Pro-first smart routing, quota cooldown failover, Deep Research, Canvas, Gems, file uploads, and local image/video download.",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "repository": "https://github.com/deancyl/antigravity-gemini-web",
   "suggestedPrompts": [
     "登录我的 Gemini 网页版账号并查看当前可用模型和模式",

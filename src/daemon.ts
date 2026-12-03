@@ -39,6 +39,7 @@ import {
   computeTokenSaveTimeoutBudget,
   extractMarkdownSection,
   formatCompactTaskRecord,
+  isShortModelRefusal,
   materializeAndAuditOutput,
   prepareContextUpload,
   resolveTokenSaveModelDefaults,
@@ -1163,6 +1164,34 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               );
               actualMode = "chat";
               askResult = await runWithMode("chat");
+            }
+          }
+
+          // Auto-heal sporadic Chat short refusals (e.g. "I cannot access local files" or over-sensitive filter)
+          // by transparently escalating to Task + 4 Neon once.
+          if (actualMode === "chat" && isShortModelRefusal(askResult.text)) {
+            appendLog(
+              paths,
+              "WARN",
+              `TokenSave task=${taskId} received short Chat refusal (${askResult.text.trim().slice(0, 80)}); escalating to Task+Neon`,
+            );
+            try {
+              const escalated = await runWithMode("task", "Deeper analysis", undefined);
+              if (!isShortModelRefusal(escalated.text)) {
+                modeFallback = {
+                  requested: "chat",
+                  actual: "task",
+                  reason: "chat_refusal_escalated_to_task_neon",
+                };
+                actualMode = "task";
+                askResult = escalated;
+              }
+            } catch (escErr) {
+              appendLog(
+                paths,
+                "WARN",
+                `TokenSave task=${taskId} refusal escalation to Task+Neon failed: ${escErr instanceof Error ? escErr.message : String(escErr)}`,
+              );
             }
           }
 

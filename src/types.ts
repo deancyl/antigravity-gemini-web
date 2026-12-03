@@ -42,6 +42,8 @@ export interface TokenSaveAutoPlan {
   mediaFileCount?: number;
   suggestedTaskType?: TokenSaveTaskType;
   suggestedParams?: Record<string, unknown>;
+  constraints?: string[];
+  commandTemplate?: string;
   warnings: string[];
 }
 
