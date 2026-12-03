@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import crypto from "node:crypto";
 import http from "node:http";
 import {
@@ -15,16 +16,31 @@ import {
   appendLog,
   buildPaths,
   loadConfig,
+  readTextUtf8Sig,
   resolveOutputDir,
   sanitizeSegment,
   StateStore,
 } from "./storage.js";
 import {
+  classifyTokenSaveSuite,
+  getGoalState,
+  initGoalState,
+  recordGoalRound,
+  rollbackGoalBaseline,
+  snapshotGoalBaselineFiles,
+  stopGoalState,
+} from "./tokensave-orchestrator.js";
+import {
   applyStagedFiles,
+  buildGitDiffBundle,
   buildTokenSavePrompt,
+  buildTranscriptHandoff,
+  compactTokenSaveDigestForOutput,
+  extractMarkdownSection,
   formatCompactTaskRecord,
   materializeAndAuditOutput,
   prepareContextUpload,
+  resolveTokenSaveModelDefaults,
   resolveTokenSaveRoute,
 } from "./tokensave.js";
 import {
@@ -33,7 +49,14 @@ import {
   BridgeError,
   InteractionMode,
   TaskRecord,
+  ThinkingLevel,
+  TokenSaveGitDiffMeta,
+  TokenSaveGitDiffMode,
+  TokenSaveHandoffMeta,
   TokenSaveModePreference,
+  TokenSaveOutputFormat,
+  TokenSavePackZipOption,
+  TokenSavePriority,
   TokenSaveTaskType,
 } from "./types.js";
 
@@ -107,10 +130,78 @@ export interface RunningDaemon {
   stop: () => Promise<void>;
 }
 
+function pickAlias(raw: Record<string, unknown>, camelKey: string, snakeKey: string): unknown {
+  return raw[camelKey] !== undefined ? raw[camelKey] : raw[snakeKey];
+}
+
+/**
+ * Normalize /api/tokensave/run request body so both camelCase and MCP/Skill snake_case work seamlessly.
+ */
+export function normalizeTokenSaveRunBody(raw: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...raw,
+    taskType: pickAlias(raw, "taskType", "task_type"),
+    conversationId: pickAlias(raw, "conversationId", "conversation_id"),
+    allowParallel: pickAlias(raw, "allowParallel", "allow_parallel"),
+    allowFallbackToChat: pickAlias(raw, "allowFallbackToChat", "allow_fallback_to_chat"),
+    extractFiles: pickAlias(raw, "extractFiles", "extract_files"),
+    responseMode: pickAlias(raw, "responseMode", "response_mode"),
+    outputPath: pickAlias(raw, "outputPath", "output_path"),
+    maxBundleKb: pickAlias(raw, "maxBundleKb", "max_bundle_kb"),
+    maxSummaryChars: pickAlias(raw, "maxSummaryChars", "max_summary_chars"),
+    contextPaths: pickAlias(raw, "contextPaths", "context_paths"),
+    excludeGlobs: pickAlias(raw, "excludeGlobs", "exclude_globs"),
+    handoffConversationId: pickAlias(raw, "handoffConversationId", "handoff_conversation_id"),
+    handoffMaxTurns: pickAlias(raw, "handoffMaxTurns", "handoff_max_turns"),
+    handoffBrainRoot: pickAlias(raw, "handoffBrainRoot", "handoff_brain_root"),
+    gitDiffRepo: pickAlias(raw, "gitDiffRepo", "git_diff_repo"),
+    gitDiffMode: pickAlias(raw, "gitDiffMode", "git_diff_mode"),
+    gitDiffPaths: pickAlias(raw, "gitDiffPaths", "git_diff_paths"),
+    waitMs: pickAlias(raw, "waitMs", "wait_ms"),
+    minDiffLines: pickAlias(raw, "minDiffLines", "min_diff_lines"),
+    thinkingLevel: pickAlias(raw, "thinkingLevel", "thinking_level"),
+    packZip: pickAlias(raw, "packZip", "pack_zip"),
+    forceReupload: pickAlias(raw, "forceReupload", "force_reupload"),
+    outputFormat: pickAlias(raw, "outputFormat", "output_format"),
+    goalRound: pickAlias(raw, "goalRound", "goal_round"),
+    exitCriteria: pickAlias(raw, "exitCriteria", "exit_criteria"),
+  };
+}
+
+/**
+ * Normalize /api/tokensave/apply request body so both camelCase and MCP/Skill snake_case work seamlessly.
+ */
+export function normalizeTokenSaveApplyBody(raw: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...raw,
+    taskId: pickAlias(raw, "taskId", "task_id"),
+    workspaceRoot: pickAlias(raw, "workspaceRoot", "workspace_root"),
+    allowedPaths: pickAlias(raw, "allowedPaths", "allowed_paths"),
+    dryRun: pickAlias(raw, "dryRun", "dry_run"),
+    verifyCmd: pickAlias(raw, "verifyCmd", "verify_cmd"),
+    rollbackOnVerifyFail: pickAlias(raw, "rollbackOnVerifyFail", "rollback_on_verify_fail"),
+    autoFixRetries: pickAlias(raw, "autoFixRetries", "auto_fix_retries"),
+  };
+}
+
 export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
   const paths = buildPaths(rootDir);
   const config = loadConfig(paths);
   const store = new StateStore(paths, config.defaultAccount);
+  // Reap stale queued/running tasks left over from a previous crashed/restarted daemon
+  await store.mutate((draft) => {
+    const nowIso = new Date().toISOString();
+    for (const task of Object.values(draft.tasks)) {
+      if (task.status === "queued" || task.status === "running") {
+        task.status = "failed";
+        task.updatedAt = nowIso;
+        task.error = {
+          code: "INTERNAL_ERROR",
+          message: "守护进程已重启，上次中断的后台任务已自动标记为失败（避免无限轮询）。",
+        };
+      }
+    }
+  });
   const guard = new ExecutionGuard(config);
   const chromeManager = new ChromeManager(paths, config, store);
   const engine = new GeminiEngine(paths, config, store, chromeManager, guard);
@@ -530,7 +621,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
       }
 
       if (method === "POST" && pathname === "/api/tokensave/run") {
-        const body = await readJsonBody(req);
+        const body = normalizeTokenSaveRunBody(await readJsonBody(req));
         if (typeof body.goal !== "string" || !body.goal.trim()) {
           throw new BridgeError("INVALID_INPUT", "goal 不能为空");
         }
@@ -542,6 +633,9 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           "summarize",
           "transform",
           "research",
+          "handoff",
+          "review",
+          "visual_qa",
           "general",
         ];
         const taskType: TokenSaveTaskType =
@@ -566,12 +660,40 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             ? sanitizeSegment(body.account, "account")
             : undefined;
         const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+        const validThinkingLevels: ThinkingLevel[] = ["low", "medium", "high"];
+        const thinkingLevel: ThinkingLevel | undefined =
+          typeof body.thinkingLevel === "string" &&
+          validThinkingLevels.includes(body.thinkingLevel.trim().toLowerCase() as ThinkingLevel)
+            ? (body.thinkingLevel.trim().toLowerCase() as ThinkingLevel)
+            : undefined;
+        const validPriorities: TokenSavePriority[] = ["balanced", "speed", "quality"];
+        const priority: TokenSavePriority =
+          typeof body.priority === "string" &&
+          validPriorities.includes(body.priority.trim().toLowerCase() as TokenSavePriority)
+            ? (body.priority.trim().toLowerCase() as TokenSavePriority)
+            : "balanced";
         const conversationId =
           typeof body.conversationId === "string" && body.conversationId.trim()
             ? body.conversationId.trim()
             : undefined;
         const allowParallel = body.allowParallel === true;
         const extractFiles = body.extractFiles === true;
+        const packZip: TokenSavePackZipOption =
+          body.packZip === true || body.packZip === "true"
+            ? true
+            : body.packZip === false || body.packZip === "false"
+              ? false
+              : "auto";
+        const forceReupload = body.forceReupload === true;
+        const outputFormat: TokenSaveOutputFormat =
+          body.outputFormat === "json" ? "json" : "markdown";
+        const goalRound =
+          typeof body.goalRound === "number" && Number.isFinite(body.goalRound)
+            ? Math.max(1, Math.floor(body.goalRound))
+            : undefined;
+        const exitCriteria = Array.isArray(body.exitCriteria)
+          ? body.exitCriteria.map(String).filter(Boolean)
+          : undefined;
         const responseMode = body.responseMode === "full" ? "full" : "compact";
         const outputPath =
           typeof body.outputPath === "string" && body.outputPath.trim()
@@ -588,26 +710,146 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         const contextPaths = Array.isArray(body.contextPaths)
           ? body.contextPaths.map(String).filter(Boolean)
           : [];
+        const handoffConversationId =
+          typeof body.handoffConversationId === "string" && body.handoffConversationId.trim()
+            ? body.handoffConversationId.trim()
+            : undefined;
+        const handoffMaxTurns =
+          typeof body.handoffMaxTurns === "number" && Number.isFinite(body.handoffMaxTurns)
+            ? body.handoffMaxTurns
+            : undefined;
+        const handoffBrainRoot =
+          typeof body.handoffBrainRoot === "string" && body.handoffBrainRoot.trim()
+            ? body.handoffBrainRoot.trim()
+            : undefined;
+        const gitDiffRepo =
+          typeof body.gitDiffRepo === "string" && body.gitDiffRepo.trim()
+            ? body.gitDiffRepo.trim()
+            : undefined;
+        const gitDiffMode = (
+          typeof body.gitDiffMode === "string" &&
+          ["all", "unstaged", "staged", "head"].includes(body.gitDiffMode)
+            ? body.gitDiffMode
+            : "all"
+        ) as TokenSaveGitDiffMode;
+        const gitDiffPaths = Array.isArray(body.gitDiffPaths)
+          ? body.gitDiffPaths.map(String).map((s) => s.trim()).filter(Boolean)
+          : typeof body.gitDiffPaths === "string" && body.gitDiffPaths.trim()
+            ? body.gitDiffPaths.split(",").map((s) => s.trim()).filter(Boolean)
+            : undefined;
         const excludeGlobs = Array.isArray(body.excludeGlobs)
           ? body.excludeGlobs.map(String).filter(Boolean)
           : [];
         const isAsync = body.async === true;
         const waitMs =
           typeof body.waitMs === "number" && Number.isFinite(body.waitMs)
-            ? Math.min(150_000, Math.max(0, body.waitMs))
-            : 90_000;
+            ? Math.min(240_000, Math.max(0, body.waitMs))
+            : 110_000;
+        const minDiffLines =
+          typeof body.minDiffLines === "number" && Number.isFinite(body.minDiffLines)
+            ? Math.max(0, Math.floor(body.minDiffLines))
+            : 0;
 
         const taskId = `ts-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
         const outDir = resolveOutputDir(paths, taskId);
+        const mergedContextPaths = [...contextPaths];
+        let handoffMeta: TokenSaveHandoffMeta | undefined;
+        if (handoffConversationId) {
+          const handoff = buildTranscriptHandoff({
+            conversationId: handoffConversationId,
+            maxTurns: handoffMaxTurns,
+            brainRoot: handoffBrainRoot,
+            repoRoot: gitDiffRepo,
+            outDir,
+          });
+          handoffMeta = {
+            conversationId: handoff.conversationId,
+            turnsIncluded: handoff.turnsIncluded,
+            bytes: handoff.bytes,
+            truncated: handoff.truncated,
+            ...(handoff.artifactInlined ? { artifactInlined: handoff.artifactInlined } : {}),
+          };
+          mergedContextPaths.unshift(handoff.handoffPath);
+        }
+        let diffChangedLines: number | undefined;
+        let gitDiffMeta: TokenSaveGitDiffMeta | undefined;
+        if (gitDiffRepo && (taskType === "review" || !handoffConversationId || body.gitDiffMode !== undefined)) {
+          const diffBundle = buildGitDiffBundle({
+            repoRoot: gitDiffRepo,
+            diffMode: gitDiffMode,
+            outDir,
+            maxKb: Math.min(256, maxBundleKb),
+            pathspecs: gitDiffPaths,
+          });
+          diffChangedLines = diffBundle.changedLines;
+          gitDiffMeta = {
+            diffMode: diffBundle.diffMode,
+            changedFiles: diffBundle.changedFiles.length,
+            changedLines: diffBundle.changedLines,
+            truncated: diffBundle.truncated,
+            ...(diffBundle.paths ? { paths: diffBundle.paths } : {}),
+          };
+          if (minDiffLines > 0 && contextPaths.length === 0 && !handoffConversationId && diffBundle.changedLines < minDiffLines) {
+            sendJson(res, 200, {
+              ok: true,
+              status: "skipped",
+              reason: "BELOW_BREAKEVEN",
+              changedFiles: diffBundle.changedFiles.length,
+              changedLines: diffBundle.changedLines,
+              minDiffLines,
+              gitDiffPath: diffBundle.gitDiffPath,
+              gitDiffMeta,
+              hint: `本次变更仅 ${diffBundle.changedLines} 行（低于门禁 ${minDiffLines} 行），建议直接在本地 Antigravity 完成审查以节省耗时与开销。`,
+            });
+            return;
+          }
+          mergedContextPaths.unshift(diffBundle.gitDiffPath);
+        }
+        const snap = store.getSnapshot();
+        let previousConversationMode: InteractionMode | undefined;
+        let previousFileHashes: Record<string, string> | undefined;
+        if (conversationId) {
+          const prevConv =
+            snap.conversations[conversationId] ??
+            Object.values(snap.conversations).find((c) => c.url === conversationId);
+          if (prevConv?.mode) {
+            previousConversationMode = prevConv.mode;
+          }
+          if (prevConv?.uploadedFileHashes) {
+            previousFileHashes = prevConv.uploadedFileHashes;
+          }
+        }
+
         const bundle =
-          contextPaths.length > 0
-            ? prepareContextUpload({ contextPaths, excludeGlobs, maxBundleKb, outDir })
+          mergedContextPaths.length > 0
+            ? prepareContextUpload({
+                contextPaths: mergedContextPaths,
+                excludeGlobs,
+                maxBundleKb,
+                packZip,
+                taskType,
+                previousFileHashes,
+                forceReupload,
+                outDir,
+              })
             : undefined;
+        const hasZipAttachment = Boolean(
+          bundle && bundle.uploadFiles.some((f) => f.toLowerCase().endsWith(".zip")),
+        );
 
         const routePlan = resolveTokenSaveRoute({
           taskType,
           requestedMode,
+          priority,
           hasContextFiles: Boolean(bundle && bundle.uploadFiles.length > 0),
+          hasZipAttachment,
+          bundleBytes: bundle?.totalInputBytes,
+          bundleFileCount: bundle?.bundledFiles.length,
+          directFileCount: bundle?.directFiles.length,
+          diffChangedLines,
+          hasExtraContextPaths: contextPaths.length > 0,
+          extractFiles,
+          previousConversationMode,
         });
         const allowFallbackToChat =
           routePlan.fallbackToChatAllowed || body.allowFallbackToChat === true;
@@ -616,10 +858,12 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           goal,
           taskType,
           extractFiles,
+          outputFormat,
+          goalRound,
+          exitCriteria,
           bundle,
         });
 
-        const snap = store.getSnapshot();
         let previewAccount = explicitAccount || snap.defaultAccount || config.defaultAccount;
         try {
           const preview = resolveAccountCandidates(snap, config, {
@@ -665,12 +909,24 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           let actualMode: InteractionMode = routePlan.primaryMode;
           let modeFallback: { requested: InteractionMode; actual: InteractionMode; reason: string } | undefined;
 
-          const runWithMode = async (m: InteractionMode): Promise<AskResult> => {
+          const runWithMode = async (
+            m: InteractionMode,
+            overrideModel?: string,
+            overrideThinking?: ThinkingLevel,
+          ): Promise<AskResult> => {
+            const defaults = resolveTokenSaveModelDefaults({
+              actualMode: m,
+              explicitModel: overrideModel ?? model,
+              explicitThinkingLevel: overrideThinking ?? thinkingLevel,
+              hasAttachments: Boolean(bundle && bundle.uploadFiles.length > 0),
+              priority,
+              config,
+            });
             if (m === "deep_research") {
               const dr = await engine.startDeepResearchPlan({
                 account: explicitAccount,
                 topic: wrappedPrompt,
-                model,
+                model: defaults.model,
                 autoStart: true,
                 allowParallel,
                 taskId,
@@ -683,12 +939,14 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             return engine.ask({
               account: explicitAccount,
               prompt: wrappedPrompt,
-              model,
+              model: defaults.model,
+              thinkingLevel: defaults.thinkingLevel,
               mode: m,
               files: bundle?.uploadFiles,
               conversationId,
               allowParallel,
               taskId,
+              timeoutMs: 300_000,
             });
           };
 
@@ -696,28 +954,66 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           try {
             askResult = await runWithMode(actualMode);
           } catch (err) {
-            const canFallback =
-              actualMode !== "chat" &&
-              allowFallbackToChat &&
+            const isChatPendingStall =
+              actualMode === "chat" &&
               err instanceof BridgeError &&
-              (err.code === "MODE_NOT_FOUND" ||
-                err.code === "ALL_ACCOUNTS_QUOTA_EXCEEDED" ||
-                err.code === "QUOTA_EXCEEDED");
-            if (!canFallback) {
-              throw err;
+              err.code === "TIMEOUT" &&
+              Boolean((err.details as Record<string, unknown> | undefined)?.pendingStall);
+
+            if (isChatPendingStall) {
+              // Strategy A (Quality-first): fallback from stalled Chat+Neon to reliable Task+Neon;
+              // if Task is unavailable/cooling, transparently fallback to Chat+Auto as final safety net.
+              appendLog(
+                paths,
+                "WARN",
+                `TokenSave task=${taskId} stalled in Chat+Neon pending-response; escalating to Task+Neon`,
+              );
+              try {
+                modeFallback = {
+                  requested: "chat",
+                  actual: "task",
+                  reason: "chat_neon_pending_stall_escalated_to_task_neon",
+                };
+                actualMode = "task";
+                askResult = await runWithMode("task", "Deeper analysis", undefined);
+              } catch (taskErr) {
+                appendLog(
+                  paths,
+                  "WARN",
+                  `TokenSave task=${taskId} Task+Neon fallback failed (${taskErr instanceof Error ? taskErr.message : String(taskErr)}); falling back to Chat+Auto`,
+                );
+                modeFallback = {
+                  requested: "chat",
+                  actual: "chat",
+                  reason: "chat_neon_pending_stall_fallback_to_chat_auto",
+                };
+                actualMode = "chat";
+                askResult = await runWithMode("chat", "Auto", undefined);
+              }
+            } else {
+              const canFallback =
+                actualMode !== "chat" &&
+                allowFallbackToChat &&
+                err instanceof BridgeError &&
+                (err.code === "MODE_NOT_FOUND" ||
+                  err.code === "ALL_ACCOUNTS_QUOTA_EXCEEDED" ||
+                  err.code === "QUOTA_EXCEEDED");
+              if (!canFallback) {
+                throw err;
+              }
+              modeFallback = {
+                requested: actualMode,
+                actual: "chat",
+                reason: err.message,
+              };
+              appendLog(
+                paths,
+                "WARN",
+                `TokenSave task=${taskId} mode=${actualMode} unavailable (${err.code}); falling back to chat`,
+              );
+              actualMode = "chat";
+              askResult = await runWithMode("chat");
             }
-            modeFallback = {
-              requested: actualMode,
-              actual: "chat",
-              reason: err.message,
-            };
-            appendLog(
-              paths,
-              "WARN",
-              `TokenSave task=${taskId} mode=${actualMode} unavailable (${err.code}); falling back to chat`,
-            );
-            actualMode = "chat";
-            askResult = await runWithMode("chat");
           }
 
           const digest = materializeAndAuditOutput({
@@ -727,10 +1023,14 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             taskType,
             requestedMode,
             actualMode,
+            routeReason: routePlan.reason,
             modeFallback,
             askResult,
             bundle,
+            gitDiffMeta,
+            handoffMeta,
             outputPath,
+            outputFormat,
             extractFiles,
             maxSummaryChars,
           });
@@ -741,11 +1041,18 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               t.accountId = askResult.accountId;
               t.mode = actualMode;
               t.status = "completed";
+              t.stage = undefined;
               t.conversationId = askResult.conversationId;
               t.conversationUrl = askResult.conversationUrl;
               t.result = askResult;
               t.tokenSave = digest;
               t.updatedAt = new Date().toISOString();
+            }
+            if (bundle?.fileHashes && askResult.conversationId && draft.conversations[askResult.conversationId]) {
+              draft.conversations[askResult.conversationId].uploadedFileHashes = {
+                ...(draft.conversations[askResult.conversationId].uploadedFileHashes ?? {}),
+                ...bundle.fileHashes,
+              };
             }
           });
         })().catch(async (err) => {
@@ -786,15 +1093,20 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         }
 
         let timedOut = false;
-        await Promise.race([
-          executionPromise,
-          new Promise<void>((resolve) => {
-            setTimeout(() => {
-              timedOut = true;
-              resolve();
-            }, waitMs);
-          }),
-        ]);
+        let raceTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            executionPromise,
+            new Promise<void>((resolve) => {
+              raceTimer = setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, waitMs);
+            }),
+          ]);
+        } finally {
+          if (raceTimer) clearTimeout(raceTimer);
+        }
 
         const currentTask = store.getSnapshot().tasks[taskId];
         if (timedOut || !currentTask || currentTask.status === "queued" || currentTask.status === "running") {
@@ -803,6 +1115,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             status: currentTask?.status ?? "running",
             taskId,
             plannedMode: routePlan.primaryMode,
+            routeReason: routePlan.reason,
             hint: `任务已超过 ${Math.round(waitMs / 1000)}s 仍在后台持续运行（未中断），请等待 30~60 秒后调用 gemini_web_get_task_status(task_id="${taskId}") 获取精简结果。`,
           });
           return;
@@ -813,7 +1126,10 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             ok: true,
             status: "completed",
             taskId,
-            tokenSave: currentTask.tokenSave,
+            tokenSave:
+              responseMode === "full"
+                ? currentTask.tokenSave
+                : compactTokenSaveDigestForOutput(currentTask.tokenSave),
             ...(responseMode === "full" && currentTask.result
               ? { fullText: currentTask.result.text }
               : {}),
@@ -834,25 +1150,253 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
       }
 
       if (method === "POST" && pathname === "/api/tokensave/apply") {
-        const body = await readJsonBody(req);
+        const body = normalizeTokenSaveApplyBody(await readJsonBody(req));
         if (typeof body.taskId !== "string" || !body.taskId.trim()) {
           throw new BridgeError("INVALID_INPUT", "taskId 不能为空");
         }
         if (typeof body.workspaceRoot !== "string" || !body.workspaceRoot.trim()) {
           throw new BridgeError("INVALID_INPUT", "workspaceRoot 不能为空");
         }
-        const applyRes = applyStagedFiles({
+        const taskId = body.taskId.trim();
+        const workspaceRoot = body.workspaceRoot.trim();
+        const filesFilter = Array.isArray(body.files) ? body.files.map(String).filter(Boolean) : undefined;
+        const allowedPaths = Array.isArray(body.allowedPaths)
+          ? body.allowedPaths.map(String).filter(Boolean)
+          : typeof body.allowedPaths === "string" && body.allowedPaths.trim()
+            ? body.allowedPaths.split(",").map((s) => s.trim()).filter(Boolean)
+            : undefined;
+        const dryRun = body.dryRun !== false;
+        const force = body.force === true;
+        const verifyCmd = typeof body.verifyCmd === "string" ? body.verifyCmd : undefined;
+        const rollbackOnVerifyFail = body.rollbackOnVerifyFail !== false;
+        const rollback = body.rollback === true;
+        const autoFixRetries =
+          typeof body.autoFixRetries === "number" && Number.isFinite(body.autoFixRetries)
+            ? Math.min(2, Math.max(0, Math.floor(body.autoFixRetries)))
+            : 0;
+
+        let applyRes = applyStagedFiles({
           paths,
-          taskId: body.taskId.trim(),
-          workspaceRoot: body.workspaceRoot.trim(),
-          files: Array.isArray(body.files) ? body.files.map(String).filter(Boolean) : undefined,
-          dryRun: body.dryRun !== false,
-          force: body.force === true,
-          verifyCmd: typeof body.verifyCmd === "string" ? body.verifyCmd : undefined,
-          rollbackOnVerifyFail: body.rollbackOnVerifyFail !== false,
-          rollback: body.rollback === true,
+          taskId,
+          workspaceRoot,
+          files: filesFilter,
+          allowedPaths,
+          dryRun,
+          force,
+          verifyCmd,
+          rollbackOnVerifyFail,
+          rollback,
         });
+
+        // Optional verify-fail auto-fix loop: send concise stderr back to the same Gemini Web conversation
+        if (!dryRun && !rollback && autoFixRetries > 0 && applyRes.verify && !applyRes.verify.passed) {
+          const snap = store.getSnapshot();
+          const origTask = snap.tasks[taskId];
+          const convId = origTask?.conversationId || origTask?.tokenSave?.conversationId;
+          if (convId && origTask) {
+            const autoFixHistory: NonNullable<typeof applyRes.autoFixHistory> = [];
+            for (let attempt = 1; attempt <= autoFixRetries; attempt += 1) {
+              const errSnippet = (applyRes.verify?.outputTail || "").slice(-3800);
+              const fixTaskId = `ts-fix-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+              try {
+                const fixPrompt = buildTokenSavePrompt({
+                  goal: [
+                    `The previous code changes failed local verification command: \`${verifyCmd}\` (exitCode=${applyRes.verify?.exitCode}).`,
+                    "Workspace has been rolled back to clean state. Please fix the root cause and output minimal `patch:<relpath>` SEARCH/REPLACE blocks (or full `file:<relpath>` blocks) to resolve the failure.",
+                    "",
+                    "Verification failure output:",
+                    "```text",
+                    errSnippet,
+                    "```",
+                  ].join("\n"),
+                  taskType: "code",
+                  extractFiles: true,
+                });
+                const fixAsk = await engine.ask({
+                  account: origTask.accountId,
+                  prompt: fixPrompt,
+                  mode: origTask.mode === "chat" ? "chat" : "task",
+                  conversationId: convId,
+                  taskId: fixTaskId,
+                });
+                const fixDigest = materializeAndAuditOutput({
+                  paths,
+                  taskId: fixTaskId,
+                  goal: `Auto-fix attempt ${attempt} for ${taskId}`,
+                  taskType: "code",
+                  requestedMode: "auto",
+                  actualMode: fixAsk.mode,
+                  askResult: fixAsk,
+                  extractFiles: true,
+                });
+                if (!fixDigest.audit.passed || fixDigest.stagedFiles.length === 0) {
+                  autoFixHistory.push({
+                    attempt,
+                    fixTaskId,
+                    verifyPassed: false,
+                    error:
+                      fixDigest.stagedFiles.length === 0
+                        ? "自动修复未产出可合入代码块"
+                        : "自动修复产物未通过机械质检",
+                  });
+                  break;
+                }
+                applyRes = applyStagedFiles({
+                  paths,
+                  taskId: fixTaskId,
+                  workspaceRoot,
+                  files: filesFilter,
+                  allowedPaths,
+                  dryRun: false,
+                  force: false,
+                  verifyCmd,
+                  rollbackOnVerifyFail: true,
+                });
+                const passed = Boolean(applyRes.verify?.passed);
+                autoFixHistory.push({ attempt, fixTaskId, verifyPassed: passed });
+                if (passed) break;
+              } catch (err) {
+                autoFixHistory.push({
+                  attempt,
+                  fixTaskId,
+                  verifyPassed: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                break;
+              }
+            }
+            applyRes = { ...applyRes, autoFixHistory };
+          }
+        }
+
         sendJson(res, 200, { ok: true, ...applyRes });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/tokensave/section") {
+        const taskId = (urlObj.searchParams.get("taskId") || urlObj.searchParams.get("task_id") || "").trim();
+        const heading = (urlObj.searchParams.get("heading") || "").trim();
+        const maxCharsRaw = Number(urlObj.searchParams.get("maxChars") || urlObj.searchParams.get("max_chars") || "6000");
+        const maxChars = Number.isFinite(maxCharsRaw) ? maxCharsRaw : 6000;
+        if (!taskId || !heading) {
+          throw new BridgeError("INVALID_INPUT", "taskId 与 heading 参数均不能为空");
+        }
+        const snap = store.getSnapshot();
+        const task = snap.tasks[taskId];
+        const reportPath = task?.tokenSave?.savedReportPath;
+        if (!reportPath || !fs.existsSync(reportPath)) {
+          sendJson(res, 404, { ok: false, error: { code: "INVALID_INPUT", message: `未找到任务报告文件: ${taskId}` } });
+          return;
+        }
+        const markdown = readTextUtf8Sig(reportPath);
+        const section = extractMarkdownSection(markdown, heading, maxChars);
+        sendJson(res, 200, {
+          ok: true,
+          taskId,
+          savedReportPath: reportPath,
+          ...section,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/classify") {
+        const raw = await readJsonBody(req);
+        const goal = typeof raw.goal === "string" ? raw.goal : "";
+        if (!goal.trim()) {
+          throw new BridgeError("INVALID_INPUT", "goal 不能为空");
+        }
+        const plan = classifyTokenSaveSuite({
+          goal,
+          workspaceRoot: pickAlias(raw, "workspaceRoot", "workspace_root") as string | undefined,
+          conversationId: pickAlias(raw, "conversationId", "conversation_id") as string | undefined,
+          brainRoot: pickAlias(raw, "brainRoot", "brain_root") as string | undefined,
+          contextPaths: Array.isArray(pickAlias(raw, "contextPaths", "context_paths"))
+            ? (pickAlias(raw, "contextPaths", "context_paths") as unknown[]).map(String)
+            : undefined,
+          gitDiffPaths: Array.isArray(pickAlias(raw, "gitDiffPaths", "git_diff_paths"))
+            ? (pickAlias(raw, "gitDiffPaths", "git_diff_paths") as unknown[]).map(String)
+            : undefined,
+        });
+        sendJson(res, 200, { ok: true, plan });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/goal/init") {
+        const raw = await readJsonBody(req);
+        const state = initGoalState({
+          paths,
+          goal: String(raw.goal || ""),
+          workspaceRoot: String(pickAlias(raw, "workspaceRoot", "workspace_root") || ""),
+          exitCriteria: Array.isArray(pickAlias(raw, "exitCriteria", "exit_criteria"))
+            ? (pickAlias(raw, "exitCriteria", "exit_criteria") as unknown[]).map(String)
+            : [],
+          allowedPaths: Array.isArray(pickAlias(raw, "allowedPaths", "allowed_paths"))
+            ? (pickAlias(raw, "allowedPaths", "allowed_paths") as unknown[]).map(String)
+            : undefined,
+          maxRounds: pickAlias(raw, "maxRounds", "max_rounds") as number | undefined,
+          maxEvidenceRounds: pickAlias(raw, "maxEvidenceRounds", "max_evidence_rounds") as number | undefined,
+          conversationId: pickAlias(raw, "conversationId", "conversation_id") as string | undefined,
+        });
+        sendJson(res, 200, { ok: true, state });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/goal/snapshot") {
+        const raw = await readJsonBody(req);
+        const goalId = String(pickAlias(raw, "goalId", "goal_id") || "");
+        const files = Array.isArray(raw.files) ? raw.files.map(String) : [];
+        const state = snapshotGoalBaselineFiles(paths, goalId, files);
+        sendJson(res, 200, { ok: true, state });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/goal/record") {
+        const raw = await readJsonBody(req);
+        const result = recordGoalRound({
+          paths,
+          goalId: String(pickAlias(raw, "goalId", "goal_id") || ""),
+          kind: raw.kind === "evidence" ? "evidence" : "edit",
+          taskId: pickAlias(raw, "taskId", "task_id") as string | undefined,
+          conversationId: pickAlias(raw, "conversationId", "conversation_id") as string | undefined,
+          changedFiles: Array.isArray(pickAlias(raw, "changedFiles", "changed_files"))
+            ? (pickAlias(raw, "changedFiles", "changed_files") as unknown[]).map(String)
+            : [],
+          verifyCommand: pickAlias(raw, "verifyCommand", "verify_command") as string | undefined,
+          verifyExitCode: pickAlias(raw, "verifyExitCode", "verify_exit_code") as number | undefined,
+          visualQaP0Count: pickAlias(raw, "visualQaP0Count", "visual_qa_p0_count") as number | undefined,
+          passed: raw.passed === true,
+          failedChecks: pickAlias(raw, "failedChecks", "failed_checks") as number | undefined,
+          passedChecks: pickAlias(raw, "passedChecks", "passed_checks") as number | undefined,
+          errorTail: pickAlias(raw, "errorTail", "error_tail") as string | undefined,
+          needFiles: Array.isArray(pickAlias(raw, "needFiles", "need_files"))
+            ? (pickAlias(raw, "needFiles", "need_files") as unknown[]).map(String)
+            : undefined,
+          notes: typeof raw.notes === "string" ? raw.notes : undefined,
+        });
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/goal/rollback") {
+        const raw = await readJsonBody(req);
+        const goalId = String(pickAlias(raw, "goalId", "goal_id") || "");
+        const resRb = rollbackGoalBaseline(paths, goalId);
+        sendJson(res, 200, { ok: true, ...resRb });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/tokensave/goal/stop") {
+        const raw = await readJsonBody(req);
+        const goalId = String(pickAlias(raw, "goalId", "goal_id") || "");
+        const state = stopGoalState(paths, goalId);
+        sendJson(res, 200, { ok: true, state });
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/api/tokensave/goal/")) {
+        const goalId = decodeURIComponent(pathname.slice("/api/tokensave/goal/".length));
+        const state = getGoalState(paths, goalId);
+        sendJson(res, 200, { ok: true, state });
         return;
       }
 
@@ -951,7 +1495,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
       reconcileTimer = null;
     }
     appendLog(paths, "INFO", `Daemon shutting down (pid=${process.pid}, port=${port})`);
-    await chromeManager.closeAllSessions();
+    await chromeManager.closeAllSessions({ stopReaper: true });
     store.clearDaemonInfoIfOwner(process.pid);
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -972,6 +1516,16 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
     startedAt,
     token,
   });
+
+  await store.pruneHistory().then((pruned) => {
+    if (pruned.prunedTasks > 0 || pruned.prunedOutputDirs > 0) {
+      appendLog(
+        paths,
+        "INFO",
+        `Startup history prune: removed ${pruned.prunedTasks} old task(s) and ${pruned.prunedOutputDirs} expired output dir(s)`,
+      );
+    }
+  }).catch(() => {});
 
   appendLog(paths, "INFO", `Daemon listening on http://${host}:${port} (pid=${process.pid})`);
 

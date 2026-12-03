@@ -451,8 +451,8 @@ export class ChromeManager {
     return true;
   }
 
-  async closeAllSessions(): Promise<void> {
-    if (this.idleTimer) {
+  async closeAllSessions(options?: { stopReaper?: boolean }): Promise<void> {
+    if (options?.stopReaper && this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
     }

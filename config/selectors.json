@@ -29,9 +29,9 @@
   ],
   "sendButton": [
     "button[aria-label='Send message']",
-    "button[aria-label*='Send' i]:not([disabled])",
-    "button[aria-label*='发送']:not([disabled])",
-    "button.send-button:not([disabled])"
+    "button[aria-label*='Send' i]",
+    "button[aria-label*='发送']",
+    "button.send-button"
   ],
   "stopButton": [
     "button[aria-label*='Stop response' i]",
@@ -54,6 +54,15 @@
     "div[role='menu'] button[role='menuitem']",
     "div[role='menu'] [role='menuitemradio']",
     "div.cdk-overlay-pane button[role='menuitem']"
+  ],
+  "thinkingLevelTrigger": [
+    "gem-menu-item[role='menuitem']:has-text('Thinking level')",
+    "gem-menu-item:has-text('Thinking level')",
+    "gem-menu-item:has-text('思考等级')"
+  ],
+  "thinkingLevelItems": [
+    "gem-menu-item[role='menuitemradio']",
+    "[role='menuitemradio']"
   ],
   "toolsMenuButton": [
     "button[aria-label='Upload & tools']",
@@ -125,6 +134,24 @@
       "button:has-text('Create video')"
     ]
   },
+  "chatModeChips": [
+    "button.gem-segmented-button-action:has-text('Chat')",
+    "button[role='tab']:has-text('Chat')",
+    "button.gem-segmented-button-action:has-text('对话')"
+  ],
+  "attachmentIndicators": [
+    "uploader-file-preview",
+    "file-preview",
+    "xap-file-preview",
+    "[class*='file-preview']",
+    "input-area-v2 img[src^='blob:']",
+    "input-area-v2 img[src^='data:image']",
+    "[data-test-id*='file-preview' i]",
+    "[data-test-id*='attachment' i]",
+    "button[aria-label*='Remove file' i]",
+    "button[aria-label*='Remove' i]",
+    "button[aria-label*='移除']"
+  ],
   "taskActiveIndicators": [
     "button.gem-segmented-button-action[aria-pressed='true']:has-text('Task')",
     "button.gem-segmented-button-action[aria-pressed='true']:has-text('任务')",
@@ -169,7 +196,12 @@
   "mediaDownloadButtons": [
     "model-response button[aria-label*='Download' i]",
     "model-response button[aria-label*='下载']",
-    "model-response a[download]"
+    "model-response a[download]",
+    "immersive-panel button[aria-label*='Download' i]",
+    "immersive-panel button[aria-label*='下载']",
+    "immersive-panel a[download]",
+    "code-immersive-panel button[aria-label*='Download' i]",
+    "[data-test-id='immersive-panel'] button[aria-label*='Download' i]"
   ],
   "gemLinks": [
     "a[href*='/gem/']"

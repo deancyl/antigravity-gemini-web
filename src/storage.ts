@@ -178,7 +178,7 @@ export function sanitizeSegment(raw: string, fieldName = "id"): string {
 }
 
 /**
- * Verify resolved targetPath strictly remains inside baseDir (anti zip-slip / sibling escape).
+ * Verify resolved targetPath strictly remains inside baseDir (anti zip-slip, sibling & symlink escape).
  */
 export function assertInsideBaseDir(baseDir: string, targetPath: string): string {
   const resolvedBase = path.resolve(baseDir);
@@ -189,6 +189,27 @@ export function assertInsideBaseDir(baseDir: string, targetPath: string): string
       "INVALID_INPUT",
       `目标路径越界：${resolvedTarget} 不在允许目录 ${resolvedBase} 内`,
     );
+  }
+
+  // Symlink / junction escape defense: resolve nearest existing ancestor to realpath
+  if (fs.existsSync(resolvedBase)) {
+    const realBase = fs.realpathSync(resolvedBase);
+    let probe = resolvedTarget;
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe);
+      const realRel = path.relative(realBase, realProbe);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        throw new BridgeError(
+          "INVALID_INPUT",
+          `目标路径存在符号链接越界：${resolvedTarget} (-> ${realProbe}) 不在允许目录 ${realBase} 内`,
+        );
+      }
+    }
   }
   return resolvedTarget;
 }
@@ -318,12 +339,59 @@ export class StateStore {
 
   async mutate<T>(fn: (draft: PersistedState) => T): Promise<T> {
     let result!: T;
-    this.writeQueue = this.writeQueue.then(() => {
+    const next = this.writeQueue.then(() => {
       result = fn(this.state);
       writeJsonAtomic(this.paths.stateFile, this.state);
     });
-    await this.writeQueue;
+    // Isolate per-call failures so a single transient IO error never permanently poisons writeQueue
+    this.writeQueue = next.catch(() => {});
+    await next;
     return result;
+  }
+
+  async pruneHistory(options?: { maxFinishedTasks?: number; outputRetentionDays?: number }): Promise<{
+    prunedTasks: number;
+    prunedOutputDirs: number;
+  }> {
+    const maxFinished = Math.max(20, options?.maxFinishedTasks ?? 200);
+    const retentionMs = Math.max(1, options?.outputRetentionDays ?? 7) * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    let prunedTasks = 0;
+
+    await this.mutate((draft) => {
+      const finished = Object.values(draft.tasks)
+        .filter((t) => t.status === "completed" || t.status === "failed" || t.status === "need_auth")
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      if (finished.length > maxFinished) {
+        for (const old of finished.slice(maxFinished)) {
+          delete draft.tasks[old.id];
+          prunedTasks += 1;
+        }
+      }
+    });
+
+    let prunedOutputDirs = 0;
+    const activeIds = new Set(
+      Object.values(this.state.tasks)
+        .filter((t) => t.status === "queued" || t.status === "running" || t.status === "awaiting_confirmation")
+        .map((t) => t.id),
+    );
+    if (fs.existsSync(this.paths.outputsDir)) {
+      for (const entry of fs.readdirSync(this.paths.outputsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || activeIds.has(entry.name)) continue;
+        const dirPath = path.join(this.paths.outputsDir, entry.name);
+        try {
+          const st = fs.statSync(dirPath);
+          if (now - st.mtimeMs > retentionMs) {
+            fs.rmSync(dirPath, { recursive: true, force: true });
+            prunedOutputDirs += 1;
+          }
+        } catch {
+          // ignore locked or transient dir
+        }
+      }
+    }
+    return { prunedTasks, prunedOutputDirs };
   }
 
   async ensureAccount(rawAccountId: string, label?: string): Promise<AccountRecord> {

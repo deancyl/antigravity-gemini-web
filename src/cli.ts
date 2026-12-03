@@ -1,9 +1,493 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { detectBrowserExecutable } from "./browser-finder.js";
 import { DaemonClient } from "./daemon-client.js";
-import { buildPaths, loadConfig, loadSelectors } from "./storage.js";
+import { buildPaths, loadConfig, loadSelectors, readTextUtf8Sig, writeJsonAtomic } from "./storage.js";
+import { buildTranscriptHandoff, writeTextAtomic } from "./tokensave.js";
+import {
+  classifyTokenSaveSuite,
+  getGoalState,
+  initGoalState,
+  recordGoalRound,
+  rollbackGoalBaseline,
+  snapshotGoalBaselineFiles,
+  stopGoalState,
+} from "./tokensave-orchestrator.js";
+import { BridgeError } from "./types.js";
 
-async function main(): Promise<void> {
-  const [command = "doctor", arg1, arg2] = process.argv.slice(2);
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function readJsonPayloadFile(filePath: string): Record<string, unknown> {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    throw new BridgeError("INVALID_INPUT", `Payload JSON 文件不存在: ${resolved}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readTextUtf8Sig(resolved));
+  } catch (err) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      `解析 Payload JSON 失败 (${resolved}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new BridgeError("INVALID_INPUT", `Payload JSON 顶层必须是对象: ${resolved}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export function parseTokensaveRunArgs(args: string[]): Record<string, unknown> {
+  if (args.length === 0) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      "用法: node dist/src/cli.js tokensave-run <payload.json> 或使用直接参数 (--task-type/--goal/--git-diff-repo/--output/--min-diff-lines/--mode)",
+    );
+  }
+
+  let base: Record<string, unknown> = {};
+  const overrides: Record<string, unknown> = {};
+  const contextPaths: string[] = [];
+  const gitDiffPaths: string[] = [];
+
+  const readVal = (flag: string, idx: number): string => {
+    const val = args[idx + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new BridgeError("INVALID_INPUT", `参数 ${flag} 缺少参数值`);
+    }
+    return val;
+  };
+
+  const parseIntVal = (flag: string, raw: string): number => {
+    if (!/^\d+$/.test(raw.trim())) {
+      throw new BridgeError("INVALID_INPUT", `参数 ${flag} 必须为非负整数，收到: ${raw}`);
+    }
+    return Number.parseInt(raw.trim(), 10);
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (!token.startsWith("--")) {
+      if (i === 0 && Object.keys(base).length === 0) {
+        base = readJsonPayloadFile(token);
+        continue;
+      }
+      throw new BridgeError("INVALID_INPUT", `无法识别的位置参数: ${token}`);
+    }
+
+    switch (token) {
+      case "--payload":
+        base = readJsonPayloadFile(readVal(token, i));
+        i += 1;
+        break;
+      case "--task-type":
+        overrides.task_type = readVal(token, i);
+        i += 1;
+        break;
+      case "--goal":
+        overrides.goal = readVal(token, i);
+        i += 1;
+        break;
+      case "--git-diff-repo":
+        overrides.git_diff_repo = readVal(token, i);
+        i += 1;
+        break;
+      case "--git-diff-mode":
+        overrides.git_diff_mode = readVal(token, i);
+        i += 1;
+        break;
+      case "--git-diff-path":
+      case "--git-diff-paths": {
+        const raw = readVal(token, i);
+        for (const p of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+          gitDiffPaths.push(p);
+        }
+        i += 1;
+        break;
+      }
+      case "--output":
+      case "--output-path":
+        overrides.output_path = readVal(token, i);
+        i += 1;
+        break;
+      case "--mode":
+        overrides.mode = readVal(token, i);
+        i += 1;
+        break;
+      case "--model":
+        overrides.model = readVal(token, i);
+        i += 1;
+        break;
+      case "--thinking-level": {
+        const lvl = readVal(token, i).trim().toLowerCase();
+        if (!["low", "medium", "high"].includes(lvl)) {
+          throw new BridgeError("INVALID_INPUT", `参数 --thinking-level 必须为 low|medium|high，收到: ${lvl}`);
+        }
+        overrides.thinking_level = lvl;
+        i += 1;
+        break;
+      }
+      case "--priority": {
+        const pri = readVal(token, i).trim().toLowerCase();
+        if (!["balanced", "speed", "quality"].includes(pri)) {
+          throw new BridgeError("INVALID_INPUT", `参数 --priority 必须为 balanced|speed|quality，收到: ${pri}`);
+        }
+        overrides.priority = pri;
+        i += 1;
+        break;
+      }
+      case "--account":
+        overrides.account = readVal(token, i);
+        i += 1;
+        break;
+      case "--conversation-id":
+        overrides.conversation_id = readVal(token, i);
+        i += 1;
+        break;
+      case "--handoff-conversation-id":
+        overrides.handoff_conversation_id = readVal(token, i);
+        i += 1;
+        break;
+      case "--handoff-max-turns":
+        overrides.handoff_max_turns = parseIntVal(token, readVal(token, i));
+        i += 1;
+        break;
+      case "--min-diff-lines":
+        overrides.min_diff_lines = parseIntVal(token, readVal(token, i));
+        i += 1;
+        break;
+      case "--wait-ms":
+        overrides.wait_ms = parseIntVal(token, readVal(token, i));
+        i += 1;
+        break;
+      case "--max-summary-chars":
+        overrides.max_summary_chars = parseIntVal(token, readVal(token, i));
+        i += 1;
+        break;
+      case "--context-path":
+      case "--input-dir":
+      case "--input-file":
+        contextPaths.push(readVal(token, i));
+        i += 1;
+        break;
+      case "--context-paths":
+      case "--input-files": {
+        const raw = readVal(token, i);
+        for (const p of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+          contextPaths.push(p);
+        }
+        i += 1;
+        break;
+      }
+      case "--response-mode":
+        overrides.response_mode = readVal(token, i);
+        i += 1;
+        break;
+      case "--extract-files":
+        overrides.extract_files = true;
+        break;
+      case "--pack-zip": {
+        const nextVal = args[i + 1];
+        if (nextVal && !nextVal.startsWith("--") && ["auto", "true", "false"].includes(nextVal.toLowerCase())) {
+          const v = nextVal.toLowerCase();
+          overrides.pack_zip = v === "auto" ? "auto" : v === "true";
+          i += 1;
+        } else {
+          overrides.pack_zip = true;
+        }
+        break;
+      }
+      case "--force-reupload":
+        overrides.force_reupload = true;
+        break;
+      case "--output-format": {
+        const fmt = readVal(token, i).trim().toLowerCase();
+        if (!["markdown", "json"].includes(fmt)) {
+          throw new BridgeError("INVALID_INPUT", `参数 --output-format 必须为 markdown|json，收到: ${fmt}`);
+        }
+        overrides.output_format = fmt;
+        i += 1;
+        break;
+      }
+      case "--goal-round":
+        overrides.goal_round = parseIntVal(token, readVal(token, i));
+        i += 1;
+        break;
+      case "--exit-criteria": {
+        const cur = Array.isArray(overrides.exit_criteria) ? (overrides.exit_criteria as string[]) : [];
+        cur.push(readVal(token, i));
+        overrides.exit_criteria = cur;
+        i += 1;
+        break;
+      }
+      case "--async":
+        overrides.async = true;
+        break;
+      case "--quiet":
+        overrides.quiet = true;
+        break;
+      case "--project-session": {
+        const nextVal = args[i + 1];
+        if (nextVal && !nextVal.startsWith("--")) {
+          overrides.project_session = nextVal;
+          i += 1;
+        } else {
+          overrides.project_session = true;
+        }
+        break;
+      }
+      default:
+        throw new BridgeError(
+          "INVALID_INPUT",
+          `不支持的参数: ${token}。合法参数: --task-type, --goal, --context-path (--input-dir/--input-file), --pack-zip, --git-diff-repo, --git-diff-mode, --git-diff-path, --handoff-conversation-id, --output, --mode, --model, --thinking-level, --priority, --extract-files, --wait-ms, --min-diff-lines, --payload`,
+        );
+    }
+  }
+
+  const merged: Record<string, unknown> = { ...base, ...overrides };
+  if (contextPaths.length > 0) {
+    const existing = Array.isArray(merged.context_paths)
+      ? merged.context_paths.map(String)
+      : Array.isArray(merged.contextPaths)
+        ? merged.contextPaths.map(String)
+        : [];
+    merged.context_paths = [...existing, ...contextPaths];
+  }
+  if (gitDiffPaths.length > 0) {
+    const existing = Array.isArray(merged.git_diff_paths)
+      ? merged.git_diff_paths.map(String)
+      : Array.isArray(merged.gitDiffPaths)
+        ? merged.gitDiffPaths.map(String)
+        : [];
+    merged.git_diff_paths = [...existing, ...gitDiffPaths];
+  }
+  return merged;
+}
+
+export function parseTokensaveApplyArgs(args: string[]): Record<string, unknown> {
+  if (args.length === 0) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      "用法: node dist/src/cli.js tokensave-apply <payload.json> 或使用直接参数 (--task-id/--workspace-root/--dry-run|--apply/--verify-cmd/--rollback)",
+    );
+  }
+
+  let base: Record<string, unknown> = {};
+  const overrides: Record<string, unknown> = {};
+  const files: string[] = [];
+  const allowedPaths: string[] = [];
+
+  const readVal = (flag: string, idx: number): string => {
+    const val = args[idx + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new BridgeError("INVALID_INPUT", `参数 ${flag} 缺少参数值`);
+    }
+    return val;
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (!token.startsWith("--")) {
+      if (i === 0 && Object.keys(base).length === 0) {
+        base = readJsonPayloadFile(token);
+        continue;
+      }
+      throw new BridgeError("INVALID_INPUT", `无法识别的位置参数: ${token}`);
+    }
+
+    switch (token) {
+      case "--payload":
+        base = readJsonPayloadFile(readVal(token, i));
+        i += 1;
+        break;
+      case "--task-id":
+        overrides.task_id = readVal(token, i);
+        i += 1;
+        break;
+      case "--workspace-root":
+        overrides.workspace_root = readVal(token, i);
+        i += 1;
+        break;
+      case "--file":
+        files.push(readVal(token, i));
+        i += 1;
+        break;
+      case "--allowed-path":
+      case "--allowed-paths": {
+        for (const p of readVal(token, i).split(",").map((s) => s.trim()).filter(Boolean)) {
+          allowedPaths.push(p);
+        }
+        i += 1;
+        break;
+      }
+      case "--verify-cmd":
+        overrides.verify_cmd = readVal(token, i);
+        i += 1;
+        break;
+      case "--auto-fix-retries": {
+        const n = Number(readVal(token, i));
+        if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 2) {
+          throw new BridgeError("INVALID_INPUT", "参数 --auto-fix-retries 必须为 0~2 的整数");
+        }
+        overrides.auto_fix_retries = n;
+        i += 1;
+        break;
+      }
+      case "--dry-run":
+        overrides.dry_run = true;
+        break;
+      case "--apply":
+        overrides.dry_run = false;
+        break;
+      case "--force":
+        overrides.force = true;
+        break;
+      case "--no-rollback":
+        overrides.rollback_on_verify_fail = false;
+        break;
+      case "--rollback":
+        overrides.rollback = true;
+        break;
+      default:
+        throw new BridgeError("INVALID_INPUT", `不支持的参数: ${token}`);
+    }
+  }
+
+  const merged: Record<string, unknown> = { ...base, ...overrides };
+  if (files.length > 0) {
+    const existing = Array.isArray(merged.files) ? merged.files.map(String) : [];
+    merged.files = [...existing, ...files];
+  }
+  if (allowedPaths.length > 0) {
+    const existing = Array.isArray(merged.allowed_paths) ? merged.allowed_paths.map(String) : [];
+    merged.allowed_paths = [...existing, ...allowedPaths];
+  }
+  return merged;
+}
+
+export function parseTokensaveHandoffArgs(args: string[]): {
+  conversationId: string;
+  repoRoot?: string;
+  outputPath?: string;
+  maxTurns?: number;
+  brainRoot?: string;
+  goalAnchor?: string;
+  ruledOut?: string[];
+} {
+  if (args.length === 0) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      "用法: node dist/src/cli.js tokensave-handoff --conversation-id <id> [--repo <dir>] [--output <PROJECT_HANDOFF.md>] [--max-turns 16] [--goal-anchor <text>] [--ruled-out <item>]",
+    );
+  }
+  let conversationId = "";
+  let repoRoot: string | undefined;
+  let outputPath: string | undefined;
+  let maxTurns: number | undefined;
+  let brainRoot: string | undefined;
+  let goalAnchor: string | undefined;
+  const ruledOut: string[] = [];
+
+  const readVal = (flag: string, idx: number): string => {
+    const val = args[idx + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new BridgeError("INVALID_INPUT", `参数 ${flag} 缺少参数值`);
+    }
+    return val;
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (!token.startsWith("--")) {
+      if (i === 0 && !conversationId) {
+        conversationId = token;
+        continue;
+      }
+      throw new BridgeError("INVALID_INPUT", `无法识别的位置参数: ${token}`);
+    }
+    switch (token) {
+      case "--conversation-id":
+        conversationId = readVal(token, i);
+        i += 1;
+        break;
+      case "--repo":
+      case "--git-diff-repo":
+        repoRoot = readVal(token, i);
+        i += 1;
+        break;
+      case "--output":
+      case "--output-path":
+        outputPath = readVal(token, i);
+        i += 1;
+        break;
+      case "--brain-root":
+        brainRoot = readVal(token, i);
+        i += 1;
+        break;
+      case "--goal-anchor":
+        goalAnchor = readVal(token, i);
+        i += 1;
+        break;
+      case "--ruled-out":
+        ruledOut.push(readVal(token, i));
+        i += 1;
+        break;
+      case "--max-turns": {
+        const raw = readVal(token, i);
+        if (!/^\d+$/.test(raw.trim())) {
+          throw new BridgeError("INVALID_INPUT", `参数 --max-turns 必须为非负整数，收到: ${raw}`);
+        }
+        maxTurns = Number.parseInt(raw.trim(), 10);
+        i += 1;
+        break;
+      }
+      default:
+        throw new BridgeError("INVALID_INPUT", `不支持的参数: ${token}`);
+    }
+  }
+  if (!conversationId.trim()) {
+    throw new BridgeError("INVALID_INPUT", "缺少必填参数 --conversation-id");
+  }
+  return {
+    conversationId: conversationId.trim(),
+    repoRoot,
+    outputPath,
+    maxTurns,
+    brainRoot,
+    ...(goalAnchor ? { goalAnchor } : {}),
+    ...(ruledOut.length > 0 ? { ruledOut } : {}),
+  };
+}
+
+function resolveProjectSessionKey(body: Record<string, unknown>): string | undefined {
+  const raw = body.project_session ?? body.projectSession;
+  if (!raw) return undefined;
+  const seed =
+    typeof raw === "string" && raw.trim()
+      ? raw.trim()
+      : String(body.git_diff_repo ?? body.gitDiffRepo ?? process.cwd());
+  return crypto.createHash("sha256").update(path.resolve(seed).toLowerCase()).digest("hex").slice(0, 16);
+}
+
+function loadProjectSessions(sessionsPath: string): Record<string, { conversationId: string; updatedAt: string }> {
+  if (!fs.existsSync(sessionsPath)) return {};
+  try {
+    const parsed = JSON.parse(readTextUtf8Sig(sessionsPath));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, { conversationId: string; updatedAt: string }>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function main(): Promise<void> {
+  const restArgs = process.argv.slice(2);
+  const [command = "doctor", arg1, arg2] = restArgs;
   const client = new DaemonClient();
 
   if (command === "doctor") {
@@ -76,17 +560,352 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "tokensave-run") {
+    const body = parseTokensaveRunArgs(restArgs.slice(1));
+    const paths = buildPaths();
+    const projectSessionsPath = path.join(paths.dataDir, "project-sessions.json");
+    const projectKey = resolveProjectSessionKey(body);
+    if (projectKey && !body.conversation_id && !body.conversationId) {
+      const sessions = loadProjectSessions(projectSessionsPath);
+      const saved = sessions[projectKey];
+      if (saved?.conversationId) {
+        body.conversation_id = saved.conversationId;
+      }
+    }
+    const quiet = body.quiet === true;
+    const startedAtMs = Date.now();
+    const rawWait =
+      typeof body.waitMs === "number"
+        ? body.waitMs
+        : typeof body.wait_ms === "number"
+          ? body.wait_ms
+          : 180_000;
+    const waitMs = body.async === true ? 0 : Math.min(240_000, Math.max(0, rawWait));
+    let res = await client.request<Record<string, unknown>>(
+      "POST",
+      "/api/tokensave/run",
+      { ...body, waitMs },
+      waitMs + 30_000,
+    );
+
+    // Zero-AGY-Token local polling: if synchronous CLI call gets 202 running/queued, wait locally until terminal state
+    if (
+      body.async !== true &&
+      (res.status === "running" || res.status === "queued") &&
+      typeof res.taskId === "string"
+    ) {
+      const taskId = res.taskId;
+      const pollDeadline = Date.now() + 240_000;
+      let lastHeartbeatAt = 0;
+      if (!quiet) {
+        const elapsed = Math.round((Date.now() - startedAtMs) / 1000);
+        process.stderr.write(`[tokensave] task=${taskId} status=${res.status} elapsed=${elapsed}s\n`);
+        lastHeartbeatAt = Date.now();
+      }
+      while (Date.now() < pollDeadline) {
+        await sleep(8_000);
+        const poll = await client.request<Record<string, unknown>>(
+          "GET",
+          `/api/tasks/${encodeURIComponent(taskId)}?compact=true`,
+          undefined,
+          30_000,
+        );
+        const task = poll?.task as Record<string, unknown> | undefined;
+        const st = typeof task?.status === "string" ? task.status : "";
+        if (st === "completed") {
+          res = {
+            ok: true,
+            status: "completed",
+            taskId,
+            tokenSave: task?.tokenSave,
+          };
+          break;
+        }
+        if (st === "failed" || st === "need_auth") {
+          res = {
+            ok: false,
+            status: st,
+            taskId,
+            error: task?.error ?? { code: "INTERNAL_ERROR", message: "TokenSave 任务执行失败" },
+          };
+          break;
+        }
+        if (!quiet && Date.now() - lastHeartbeatAt >= 30_000) {
+          const elapsed = Math.round((Date.now() - startedAtMs) / 1000);
+          process.stderr.write(`[tokensave] task=${taskId} status=${st || "running"} elapsed=${elapsed}s\n`);
+          lastHeartbeatAt = Date.now();
+        }
+      }
+    }
+
+    if (projectKey && res.status === "completed") {
+      const ts = res.tokenSave as Record<string, unknown> | undefined;
+      const convId = typeof ts?.conversationId === "string" ? ts.conversationId.trim() : "";
+      if (convId) {
+        const sessions = loadProjectSessions(projectSessionsPath);
+        sessions[projectKey] = { conversationId: convId, updatedAt: new Date().toISOString() };
+        writeJsonAtomic(projectSessionsPath, sessions);
+      }
+    }
+
+    console.log(JSON.stringify(res, null, 2));
+    if (res.ok === false || res.status === "failed" || res.status === "need_auth") {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === "tokensave-handoff") {
+    const opts = parseTokensaveHandoffArgs(restArgs.slice(1));
+    const paths = buildPaths();
+    const outDir = path.join(paths.dataDir, "handoffs", opts.conversationId);
+    const result = buildTranscriptHandoff({
+      conversationId: opts.conversationId,
+      repoRoot: opts.repoRoot,
+      maxTurns: opts.maxTurns,
+      brainRoot: opts.brainRoot,
+      goalAnchor: opts.goalAnchor,
+      ruledOut: opts.ruledOut,
+      outDir,
+    });
+    let finalPath = result.handoffPath;
+    if (opts.outputPath) {
+      finalPath = path.resolve(opts.outputPath);
+      writeTextAtomic(finalPath, readTextUtf8Sig(result.handoffPath));
+    }
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          handoffPath: finalPath,
+          conversationId: result.conversationId,
+          turnsIncluded: result.turnsIncluded,
+          artifactsCount: result.artifactsCount,
+          bytes: result.bytes,
+          estimatedTokens: result.estimatedTokens,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (command === "tokensave-apply") {
+    const body = parseTokensaveApplyArgs(restArgs.slice(1));
+    const res = await client.request<Record<string, unknown>>("POST", "/api/tokensave/apply", body, 180_000);
+    console.log(JSON.stringify(res, null, 2));
+    if (res.ok === false) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === "tokensave-section") {
+    let taskId = "";
+    let heading = "";
+    let maxChars = 6000;
+    for (let i = 1; i < restArgs.length; i += 1) {
+      const tk = restArgs[i];
+      if (tk === "--task-id" && restArgs[i + 1]) {
+        taskId = restArgs[++i];
+      } else if (tk === "--heading" && restArgs[i + 1]) {
+        heading = restArgs[++i];
+      } else if (tk === "--max-chars" && restArgs[i + 1]) {
+        const n = Number(restArgs[++i]);
+        if (Number.isFinite(n) && n >= 200) maxChars = Math.floor(n);
+      }
+    }
+    if (!taskId || !heading) {
+      console.error("用法: node dist/src/cli.js tokensave-section --task-id <id> --heading <关键词> [--max-chars 6000]");
+      process.exit(1);
+    }
+    const qs = new URLSearchParams({ taskId, heading, maxChars: String(maxChars) });
+    const res = await client.request<Record<string, unknown>>("GET", `/api/tokensave/section?${qs.toString()}`, undefined, 30_000);
+    console.log(JSON.stringify(res, null, 2));
+    if (res.ok === false) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "tokensave-classify") {
+    const cliArgs = restArgs.slice(1);
+    let goal = "";
+    let workspaceRoot: string | undefined;
+    let conversationId: string | undefined;
+    let brainRoot: string | undefined;
+    const contextPaths: string[] = [];
+    const gitDiffPaths: string[] = [];
+    for (let i = 0; i < cliArgs.length; i += 1) {
+      const tk = cliArgs[i];
+      if (tk === "--goal" && cliArgs[i + 1]) goal = cliArgs[++i];
+      else if ((tk === "--workspace" || tk === "--workspace-root") && cliArgs[i + 1]) workspaceRoot = cliArgs[++i];
+      else if (tk === "--conversation-id" && cliArgs[i + 1]) conversationId = cliArgs[++i];
+      else if (tk === "--brain-root" && cliArgs[i + 1]) brainRoot = cliArgs[++i];
+      else if (["--context-path", "--input-dir", "--input-file"].includes(tk) && cliArgs[i + 1]) {
+        contextPaths.push(cliArgs[++i]);
+      } else if ((tk === "--git-diff-path" || tk === "--git-diff-paths") && cliArgs[i + 1]) {
+        for (const p of cliArgs[++i].split(",").map((s) => s.trim()).filter(Boolean)) gitDiffPaths.push(p);
+      }
+    }
+    if (!goal.trim()) {
+      console.error("用法: node cli.mjs tokensave-classify --goal '<任务描述>' [--workspace <dir>] [--conversation-id <id>] [--context-path <p>] [--git-diff-path <p>]");
+      process.exit(1);
+    }
+    const plan = classifyTokenSaveSuite({
+      goal,
+      workspaceRoot,
+      conversationId,
+      brainRoot,
+      contextPaths: contextPaths.length > 0 ? contextPaths : undefined,
+      gitDiffPaths: gitDiffPaths.length > 0 ? gitDiffPaths : undefined,
+    });
+    console.log(JSON.stringify({ ok: true, plan }, null, 2));
+    return;
+  }
+
+  if (command === "tokensave-goal") {
+    const sub = (restArgs[1] || "").trim().toLowerCase();
+    const gArgs = restArgs.slice(2);
+    const paths = buildPaths();
+    const getFlag = (flag: string): string | undefined => {
+      const idx = gArgs.indexOf(flag);
+      return idx >= 0 && gArgs[idx + 1] && !gArgs[idx + 1].startsWith("--") ? gArgs[idx + 1] : undefined;
+    };
+    const getAllFlags = (flag: string): string[] => {
+      const out: string[] = [];
+      for (let i = 0; i < gArgs.length; i += 1) {
+        if (gArgs[i] === flag && gArgs[i + 1] && !gArgs[i + 1].startsWith("--")) {
+          out.push(gArgs[i + 1]);
+        }
+      }
+      return out;
+    };
+
+    if (sub === "init") {
+      const payloadFile = getFlag("--payload");
+      const raw = payloadFile ? readJsonPayloadFile(payloadFile) : {};
+      const goal = getFlag("--goal") || String(raw.goal || "");
+      const workspaceRoot = getFlag("--workspace") || getFlag("--workspace-root") || String(raw.workspace_root || raw.workspaceRoot || "");
+      const exitCriteria = [...(Array.isArray(raw.exit_criteria) ? raw.exit_criteria.map(String) : []), ...getAllFlags("--exit-criteria")];
+      const allowedPaths = [...(Array.isArray(raw.allowed_paths) ? raw.allowed_paths.map(String) : []), ...getAllFlags("--allowed-path")];
+      const maxRoundsRaw = getFlag("--max-rounds");
+      const state = initGoalState({
+        paths,
+        goal,
+        workspaceRoot,
+        exitCriteria,
+        allowedPaths: allowedPaths.length > 0 ? allowedPaths : undefined,
+        maxRounds: maxRoundsRaw ? Number(maxRoundsRaw) : (raw.max_rounds as number | undefined),
+        conversationId: getFlag("--conversation-id") || (raw.conversation_id as string | undefined),
+      });
+      console.log(JSON.stringify({ ok: true, state }, null, 2));
+      return;
+    }
+
+    if (sub === "snapshot") {
+      const goalId = getFlag("--goal-id") || "";
+      const files = getAllFlags("--file");
+      const state = snapshotGoalBaselineFiles(paths, goalId, files);
+      console.log(JSON.stringify({ ok: true, state }, null, 2));
+      return;
+    }
+
+    if (sub === "record") {
+      const payloadFile = getFlag("--payload");
+      const raw = payloadFile ? readJsonPayloadFile(payloadFile) : {};
+      const goalId = getFlag("--goal-id") || String(raw.goal_id || raw.goalId || "");
+      const exitRaw = getFlag("--verify-exit-code");
+      const p0Raw = getFlag("--visual-qa-p0");
+      const failRaw = getFlag("--failed-checks");
+      const passRaw = getFlag("--passed-checks");
+      const passed = gArgs.includes("--passed") || raw.passed === true;
+      const result = recordGoalRound({
+        paths,
+        goalId,
+        kind: (getFlag("--kind") || raw.kind) === "evidence" ? "evidence" : "edit",
+        taskId: getFlag("--task-id") || (raw.task_id as string | undefined),
+        conversationId: getFlag("--conversation-id") || (raw.conversation_id as string | undefined),
+        changedFiles: [...(Array.isArray(raw.changed_files) ? raw.changed_files.map(String) : []), ...getAllFlags("--changed-file")],
+        verifyCommand: getFlag("--verify-cmd") || (raw.verify_command as string | undefined),
+        verifyExitCode: exitRaw !== undefined ? Number(exitRaw) : (raw.verify_exit_code as number | undefined),
+        visualQaP0Count: p0Raw !== undefined ? Number(p0Raw) : (raw.visual_qa_p0_count as number | undefined),
+        passed,
+        failedChecks: failRaw !== undefined ? Number(failRaw) : (raw.failed_checks as number | undefined),
+        passedChecks: passRaw !== undefined ? Number(passRaw) : (raw.passed_checks as number | undefined),
+        errorTail: getFlag("--error-tail") || (raw.error_tail as string | undefined),
+        needFiles: [...(Array.isArray(raw.need_files) ? raw.need_files.map(String) : []), ...getAllFlags("--need-file")],
+        notes: getFlag("--notes") || (raw.notes as string | undefined),
+      });
+      console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+      return;
+    }
+
+    if (sub === "status") {
+      const goalId = getFlag("--goal-id") || gArgs[0] || "";
+      const state = getGoalState(paths, goalId);
+      console.log(JSON.stringify({ ok: true, state }, null, 2));
+      return;
+    }
+
+    if (sub === "rollback") {
+      const goalId = getFlag("--goal-id") || gArgs[0] || "";
+      const rb = rollbackGoalBaseline(paths, goalId);
+      console.log(JSON.stringify({ ok: true, ...rb }, null, 2));
+      return;
+    }
+
+    if (sub === "stop") {
+      const goalId = getFlag("--goal-id") || gArgs[0] || "";
+      const state = stopGoalState(paths, goalId);
+      console.log(JSON.stringify({ ok: true, state }, null, 2));
+      return;
+    }
+
+    console.error("用法: node cli.mjs tokensave-goal <init|snapshot|record|status|rollback|stop> ...");
+    process.exit(1);
+  }
+
+  if (command === "tokensave-status") {
+    if (!arg1) {
+      console.error("用法: node dist/src/cli.js tokensave-status <taskId>");
+      process.exit(1);
+    }
+    const res = await client.request("GET", `/api/tasks/${encodeURIComponent(arg1)}?compact=true`, undefined, 30_000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
   if (command === "stop") {
     const res = await client.shutdownIfRunning();
     console.log(JSON.stringify({ ok: true, ...res }, null, 2));
     return;
   }
 
-  console.error("用法: node dist/src/cli.js <doctor|status|accounts|login [account] [label]|capabilities [account]|stop>");
+  console.error(
+    "用法: node dist/src/cli.js <doctor|status|accounts|refresh [stale|all|account]|login [account] [label]|capabilities [account]|tokensave-run <json|--goal ...>|tokensave-apply <json|--task-id ...>|tokensave-handoff --conversation-id <id>|tokensave-status <taskId>|stop>",
+  );
   process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const norm = (p: string): string => {
+    try {
+      const real = fs.realpathSync(p);
+      return process.platform === "win32" ? real.toLowerCase() : real;
+    } catch {
+      const resolved = path.resolve(p);
+      return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    }
+  };
+  return norm(entry) === norm(selfPath);
+}
+
+if (isDirectExecution()) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

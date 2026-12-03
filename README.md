@@ -1,10 +1,12 @@
-﻿# Antigravity Gemini Web Plugin (`gemini-web`)
+﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.3.0
 
-An Antigravity plugin (MCP Server + Skill) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — supporting multi-account isolation, Pro-first smart routing, quota cooldown failover, Deep Research, Canvas, Gems, file uploads, and full-size image/video download.
+An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, Pro-first smart routing, quota cooldown failover, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
+
+> **Full Documentation & Guides**: See the [GitHub Wiki](https://github.com/deancyl/antigravity-gemini-web/wiki) for detailed TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
+
+---
 
 ## Quick Install for Antigravity Agents
-
-If a user gives you this GitHub URL and asks you to install it into Antigravity:
 
 ### Windows (PowerShell)
 ```powershell
@@ -20,45 +22,51 @@ cd "$HOME/.gemini/config/plugins/gemini-web"
 bash ./install.sh
 ```
 
-After installation, Antigravity automatically discovers `~/.gemini/config/plugins/gemini-web` (its `plugin.json`, `mcp_config.json`, `skills/gemini-web/SKILL.md`, and `skills/gemini-web-tokensave/SKILL.md`), so both `/gemini-web` and `/gemini-web-tokensave` skills + `gemini_web_*` MCP tools become available on the next turn.
+After installation, Antigravity automatically discovers `~/.gemini/config/plugins/gemini-web`, exposing all 6 skills, `gemini_web_*` MCP tools, and the zero-search plugin CLI shim (`node "<plugin_root>/cli.mjs"`).
 
 > **Prerequisites**: Node.js 20+ and Google Chrome (or Microsoft Edge) installed locally.
 
 ---
 
-## Key Features
+## TokenSave 5-Mode Suite (Save 75%–94% AGY Tokens Without Losing Quality)
 
-- **Isolated Multi-Account Chrome Profiles**: Each Google account gets its own `data/profiles/<account>/` directory. Never touches your daily browser profile or cookies.
-- **Anti-Block Clean Login + Silent Headless Runtime**:
-  - `gemini_web_login_account` opens a clean, non-automated Chrome window so Google Sign-In never blocks it as "browser not secure".
-  - Daily execution runs silently via real Chrome `--headless=new` (no popup windows on screen).
-- **Pro-First Routing & Dynamic `pro <-> free` Detection**:
-  - Automatically prefers `pro` accounts for all tasks, filters capabilities (`video`, `deep_research`, `canvas`), and passively detects subscription upgrades/downgrades on every page load.
-- **Per-Capability Quota Cooldown & Auto-Failover**:
-  - Cooldowns are tracked per `(account, mode)` — hitting an `image` limit never blocks `video` or `deep_research` on the same account.
-  - New tasks automatically fail over to the next eligible backup account when a quota limit is hit.
-- **Single-Thread First + 5 Anti-Abuse Guardrails**:
-  - Strictly single-threaded by default (`allow_parallel: false`); opt-in idle-first parallelism (`allow_parallel: true`) is capped at `maxGlobalConcurrency: 2`, with global stagger (`2.5s`), per-account spacing (`5s`), sliding-window rate limits, global circuit breaker on security challenges, and 10-minute idle Chrome auto-reclaim.
-- **Token-Saving Offload (`/gemini-web-tokensave`)**:
-  - Uses Gemini Web's native **Task mode** (`code` / `analyze` / `draft`) and fast **Chat mode** (`summarize` / `transform`) to save Antigravity input & output tokens.
-  - Local daemon bundles `context_paths` with automatic secret exclusion (0 AGY read tokens), atomically saves full reports to disk, runs zero-token mechanical QA (lazy-truncation, syntax, refusal checks), and returns only a ~300–500 token digest + honest net token ledger.
-  - `gemini_web_tokensave_apply` provides dry-run diff audit and zero-output-token atomic workspace apply with automatic backup and test-gated rollback.
-- **Lossless Markdown & Full-Size Media Download**:
-  - Captures official Markdown via an in-page clipboard hook without touching your OS clipboard.
-  - Downloads full-resolution generated images/videos to `data/outputs/<task_id>/` and supports multi-turn continuation via `conversation_id`.
+| Skill | Role | Best For |
+| :--- | :--- | :--- |
+| **`/gemini-web-tokensave-auto`** | **Unified Master Router** | Default single entry point: 0-AGY-Token pre-flight classifier inspects live context size (`green <80k` / `yellow 80k–140k` / `red >=140k`), Git repo & diff size, and media attachments to pick `native_agy` / `main` / `mk1` / `mk2` / `goal`. |
+| **`/gemini-web-tokensave-goal`** | **Dual-Brain Convergence Loop** | Hard multi-step bugs & regressions: Gemini Web (4 Neon) diagnoses & proposes patches → Antigravity critically reviews, applies atomically, and runs real local tests/probes → feeds condensed failure evidence (`need_files` / stderr / screenshots) back to the same `conversationId` until objective Exit Gate passes or circuit breaker halts cleanly. |
+| **`/gemini-web-tokensave`** | **Main Offload Mode** | Heavy codebase audits, multi-file generation, `visual_qa` (aligned with Gemini Web's 10-file hard cap), Office/due-diligence JSON decoupling (`output_format: "json"`), and zero-waste section reading (`tokensave-section`). |
+| **`/gemini-web-tokensave-mk1`** | **Zero-Token Session Handoff** | Builds a compact 4-anchor `HANDOFF.md` directly from compact `transcript.jsonl` (never `transcript_full.jsonl`), recent workspace file paths, and `git status` at 0 AGY tokens to prevent 200k+ context snowballing. |
+| **`/gemini-web-tokensave-mk2`** | **Dual-Quota Cross Code Review** | Extracts secret-scrubbed `git diff` (with `--git-diff-path` monorepo scoping) at 0 AGY tokens for adversarial P0/P1/P2 review on Gemini Web's independent quota. |
+
+---
+
+## Key Engineering Highlights (v1.3.0)
+
+- **Five Code-Enforced Safety Iron Gates**:
+  1. **Path & Whitelist Jail**: `allowedPaths` directory whitelist + hard block on `.git/`, `.env*`, keys, and secrets.
+  2. **Anti-Truncation & Anti-Test-Tampering**: Blocks `>50%` suspicious deletions (`SUSPICIOUS_DELETION`) and net reduction of test/assertion counts (`TEST_TAMPERING`).
+  3. **Destructive Command Blocklist**: `verify_cmd` rejects `git push`, `git reset --hard`, `git clean -f`, `rm -rf /`, `Remove-Item -Recurse -Force`, `reg`, `shutdown`, and `iex`.
+  4. **Round-0 Baseline Snapshot & Auto-Rollback**: Every `goal` run snapshots original files before first mutation and rolls back cleanly on verification failure or circuit-breaker halt.
+  5. **Objective Exit Gate**: Refuses verbal completion claims without real `verifyExitCode === 0` or `visualQaP0Count === 0`.
+- **Smart Context Packing & Multimodal Alignment**:
+  - `pack_zip: "auto"` automatically packs `>=8` code files or `>180KB` into a clean `context-codebase.zip` (preserving directory trees without 512KB truncation) and deduplicates unchanged files via SHA-256 on multi-turn continuation.
+  - Supports both `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` (with trailing-whitespace-tolerant unique matching) and standard Unified Diff (`@@`) patches, plus static syntax checks for `.ts/.tsx`, `.js/.mjs/.cjs`, `.py`, `.ps1`, `.json`, and `.yaml/.yml`.
+  - Enforces Gemini Web's real **10-file per prompt** cap (native `.png/.jpg/.webp/.pdf/.docx/.doc/.xlsx/.xls/.pptx/.csv/.rtf/.zip`) with dynamic upload-settle timeouts and ZIP-bomb protection.
+- **Isolated Multi-Account Chrome Profiles & Anti-Abuse Guardrails**:
+  - Clean login window (`gemini_web_login_account`) + silent `--headless=new` execution, Pro-first routing, per-`(account, mode)` quota cooldown failover, `StateStore.mutate` fault isolation, and 7-day automatic output TTL pruning.
 
 ---
 
 ## First-Time Usage
 
-1. In Antigravity, ask:
-   > `/gemini-web login alice@example.com`
+1. In Antigravity, sign into your Gemini Web account:
+   > `/gemini-web login myaccount`
 2. Complete Google Sign-In in the clean Chrome window that opens, confirm Gemini loads, then **close that Chrome window**.
-3. Start using `/gemini-web`:
-   - `/gemini-web list capabilities`
-   - `/gemini-web generate a minimalist vector landscape poster`
-   - `/gemini-web start a Deep Research report on ...`
+3. Start using the suite:
+   - `/gemini-web-tokensave-auto <describe your task>`
+   - `/gemini-web-tokensave-goal <describe a hard bug to fix and verify>`
+   - `/gemini-web-tokensave-mk2 review my uncommitted changes in src/`
 
 ## Privacy & Local Data
 
-All browser profiles (`data/profiles/`), cookies, runtime state (`data/state.json`), generated media (`data/outputs/`), and logs (`logs/`) stay strictly on your local machine and are excluded by `.gitignore`.
+All browser profiles (`data/profiles/`), cookies, runtime state (`data/state.json`), goal snapshots (`data/goals/`), generated media (`data/outputs/`), and logs (`logs/`) stay strictly on your local machine and are excluded by `.gitignore`.

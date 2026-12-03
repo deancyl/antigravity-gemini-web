@@ -315,13 +315,36 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
     {
       goal: z.string().min(1).describe("简洁明确的任务目标与要求"),
       task_type: z
-        .enum(["code", "analyze", "draft", "summarize", "transform", "research", "general"])
+        .enum(["code", "analyze", "draft", "summarize", "transform", "research", "handoff", "review", "visual_qa", "general"])
         .optional()
-        .describe("任务类型（默认 general）：code/analyze/draft 默认走 Task 模式；summarize/transform 默认走极速 Chat 模式；research 走 Deep Research/Task"),
+        .describe("任务类型（默认 general）：code/analyze/draft/handoff 默认走 Task；review 按 diff 规模自适应（<500 行纯 diff 走快通道 Chat 保缓存，>=500 行或带额外 context 走 Task）；visual_qa/summarize/transform 走极速 Chat；research 走 Deep Research/Task"),
       context_paths: z
         .array(z.string())
         .optional()
         .describe("需上传给 Gemini 网页端的本地文件或目录路径列表（由 Daemon 零 AGY Token 脱敏打包/直传，AGY 无需预读）"),
+      handoff_conversation_id: z
+        .string()
+        .optional()
+        .describe("【mk1 零 Token 交接棒】传入 Antigravity conversationId，由 Daemon 直接读取本地精简 transcript.jsonl（绝不碰 transcript_full.jsonl）生成 HANDOFF.md 并自动打包交给 Gemini 网页端接力"),
+      handoff_max_turns: z
+        .number()
+        .int()
+        .min(2)
+        .max(30)
+        .optional()
+        .describe("【mk1】从 transcript.jsonl 提取的最近轮数上限（默认 12）"),
+      git_diff_repo: z
+        .string()
+        .optional()
+        .describe("【mk2 交叉 Code Review / mk1 现场快照】传入本地 Git 仓库路径，Daemon 零 AGY Token 自动提取脱敏 git diff 打包供 Gemini 网页端交叉审稿"),
+      git_diff_mode: z
+        .enum(["all", "unstaged", "staged", "head"])
+        .optional()
+        .describe("【mk2】git diff 提取范围：all(默认，相对 HEAD 全部改动) / unstaged / staged / head(最近一次提交 HEAD~1..HEAD)"),
+      git_diff_paths: z
+        .array(z.string())
+        .optional()
+        .describe("【mk2 多工具仓库强推荐】限定 git diff 提取的子目录/文件相对路径列表（如 [\"tools/gemini-web-bridge\"]），防止 Monorepo 跨目录改动触发 256KB 截断丢掉目标代码"),
       exclude_globs: z
         .array(z.string())
         .optional()
@@ -340,7 +363,19 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
       extract_files: z
         .boolean()
         .optional()
-        .describe("代码任务设为 true 时，自动将回复中的 `file:<relpath>` 代码块提取到隔离暂存区 staged/ 并跑机械质检，供 gemini_web_tokensave_apply 零输出 Token 审校合入（默认 false）"),
+        .describe("代码任务设为 true 时，自动将回复中的 `file:<relpath>`/`patch:<relpath>` 代码块以及 Task 原生下载的 .zip/源码文件提取到隔离暂存区 staged/ 并跑机械质检，供 gemini_web_tokensave_apply 零输出 Token 审校合入（默认 false）"),
+      pack_zip: z
+        .union([z.boolean(), z.literal("auto")])
+        .optional()
+        .describe("上下文打包格式：默认 auto（code/analyze 遇 >=8 个源码文件或 >180KB 自动打 context-codebase.zip 保留目录树不截断，小任务用 context-bundle.md）；可显式传 true/false 强制切换"),
+      force_reupload: z
+        .boolean()
+        .optional()
+        .describe("带 conversation_id 续聊时默认按 SHA-256 跳过未修改文件；设为 true 强制全量重传"),
+      output_format: z
+        .enum(["markdown", "json"])
+        .optional()
+        .describe("输出格式：默认 markdown；设为 json 时自动提取校验合法 JSON 并落盘 report.json"),
       mode: z
         .enum(["auto", "task", "chat", "deep_research", "canvas"])
         .optional()
@@ -360,7 +395,15 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
         .max(3000)
         .optional()
         .describe("精简摘要最大字符数（默认 1000）"),
-      model: z.string().optional().describe("可选模型关键词（如 Deeper analysis、Everyday help、Auto）"),
+      model: z.string().optional().describe("可选模型关键词（默认 Chat/Task 均自动选用 Deeper analysis / 4 Neon；可显式传 Auto、Everyday help 等覆盖）"),
+      thinking_level: z
+        .enum(["low", "medium", "high"])
+        .optional()
+        .describe("可选思考等级（仅 Chat + 4 Neon 生效，默认 high / Extra thorough；priority=speed 时默认 low）"),
+      priority: z
+        .enum(["balanced", "speed", "quality"])
+        .optional()
+        .describe("自动路由优化偏好：balanced（默认，平衡 4 Neon 质量/Task 配额/AGY 120s Prompt Cache）、speed（保 Cache 优先 Chat，无附件思考降为 low）、quality（凡带附件优先锁 Task + 4 Neon）"),
       account: z.string().optional().describe("可选指定账号标识"),
       conversation_id: z
         .string()
@@ -370,6 +413,13 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
         .boolean()
         .optional()
         .describe("默认 false（严格单线程）；仅任务完全独立时设 true"),
+      min_diff_lines: z
+        .number()
+        .int()
+        .min(0)
+        .max(5000)
+        .optional()
+        .describe("【mk2 盈亏门禁】当仅传 git_diff_repo 且变更总行数低于该阈值时，Daemon 0 AGY Token 直接返回 skipped(BELOW_BREAKEVEN)；auto/chat 建议 100，显式 task 建议 200"),
       async: z
         .boolean()
         .optional()
@@ -378,13 +428,13 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
         .number()
         .int()
         .min(0)
-        .max(150000)
+        .max(240000)
         .optional()
-        .describe("混合同步等待上限毫秒数（默认 90000ms，超时平滑返回 running 状态不丢失）"),
+        .describe("混合同步等待上限毫秒数（默认 180000ms，上限 240000ms，超时平滑返回 running 状态不丢失）"),
     },
     async (args) => {
       try {
-        const waitMs = args.async ? 0 : (args.wait_ms ?? 90000);
+        const waitMs = args.async ? 0 : (args.wait_ms ?? 180000);
         return formatResult(
           await client.request(
             "POST",
@@ -393,15 +443,26 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
               goal: args.goal,
               ...(args.task_type ? { taskType: args.task_type } : {}),
               ...(args.context_paths ? { contextPaths: args.context_paths } : {}),
+              ...(args.handoff_conversation_id ? { handoffConversationId: args.handoff_conversation_id } : {}),
+              ...(args.handoff_max_turns !== undefined ? { handoffMaxTurns: args.handoff_max_turns } : {}),
+              ...(args.git_diff_repo ? { gitDiffRepo: args.git_diff_repo } : {}),
+              ...(args.git_diff_mode ? { gitDiffMode: args.git_diff_mode } : {}),
+              ...(args.git_diff_paths ? { gitDiffPaths: args.git_diff_paths } : {}),
+              ...(args.min_diff_lines !== undefined ? { minDiffLines: args.min_diff_lines } : {}),
               ...(args.exclude_globs ? { excludeGlobs: args.exclude_globs } : {}),
               ...(args.max_bundle_kb !== undefined ? { maxBundleKb: args.max_bundle_kb } : {}),
               ...(args.output_path ? { outputPath: args.output_path } : {}),
               ...(args.extract_files === true ? { extractFiles: true } : {}),
+              ...(args.pack_zip !== undefined ? { packZip: args.pack_zip } : {}),
+              ...(args.force_reupload === true ? { forceReupload: true } : {}),
+              ...(args.output_format ? { outputFormat: args.output_format } : {}),
               ...(args.mode ? { mode: args.mode } : {}),
               ...(args.allow_fallback_to_chat === true ? { allowFallbackToChat: true } : {}),
               ...(args.response_mode ? { responseMode: args.response_mode } : {}),
               ...(args.max_summary_chars !== undefined ? { maxSummaryChars: args.max_summary_chars } : {}),
               ...(args.model ? { model: args.model } : {}),
+              ...(args.thinking_level ? { thinkingLevel: args.thinking_level } : {}),
+              ...(args.priority ? { priority: args.priority } : {}),
               ...(args.account ? { account: args.account } : {}),
               ...(args.conversation_id ? { conversationId: args.conversation_id } : {}),
               ...(args.allow_parallel === true ? { allowParallel: true } : {}),
@@ -434,6 +495,10 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
         .array(z.string())
         .optional()
         .describe("可选白名单相对路径列表（仅审核/合入指定文件）"),
+      allowed_paths: z
+        .array(z.string())
+        .optional()
+        .describe("【安全铁闸】允许写入的相对目录/路径白名单（如 [\"tools/gemini-web-bridge\"]），任何越界文件修改将被直接拦截"),
       verify_cmd: z
         .string()
         .optional()
@@ -450,9 +515,17 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
         .boolean()
         .optional()
         .describe("设为 true 时直接从该任务的 backup/ 快照一键回滚工作区（默认 false）"),
+      auto_fix_retries: z
+        .number()
+        .int()
+        .min(0)
+        .max(2)
+        .optional()
+        .describe("verify_cmd 失败回滚后自动发回原 Gemini Web 对话修正补丁的最大重试次数（默认 0 保守关闭，建议按需设 1）"),
     },
     async (args) => {
       try {
+        const timeoutMs = args.auto_fix_retries && args.auto_fix_retries > 0 ? 360000 : 120000;
         return formatResult(
           await client.request(
             "POST",
@@ -462,13 +535,114 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
               workspaceRoot: args.workspace_root,
               dryRun: args.dry_run !== false,
               ...(args.files ? { files: args.files } : {}),
+              ...(args.allowed_paths ? { allowedPaths: args.allowed_paths } : {}),
               ...(args.verify_cmd ? { verifyCmd: args.verify_cmd } : {}),
               rollbackOnVerifyFail: args.rollback_on_verify_fail !== false,
               ...(args.force === true ? { force: true } : {}),
               ...(args.rollback === true ? { rollback: true } : {}),
+              ...(args.auto_fix_retries !== undefined ? { autoFixRetries: args.auto_fix_retries } : {}),
             },
-            90000,
+            timeoutMs,
           ),
+        );
+      } catch (err) {
+        return formatResult({
+          ok: false,
+          error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    },
+  );
+
+  server.tool(
+    "gemini_web_tokensave_read_section",
+    "零浪费按章节读取工具：从已落盘的长 Markdown 报告中按标题关键词精准提取单个章节内容，避免将整份大报告读入 AGY 上下文。",
+    {
+      task_id: z.string().min(1).describe("gemini_web_tokensave_run 返回的 taskId"),
+      heading: z.string().min(1).describe("目标章节标题关键词（大小写不敏感子串匹配）"),
+      max_chars: z.number().int().min(200).max(20000).optional().describe("最大返回字符数（默认 6000）"),
+    },
+    async ({ task_id, heading, max_chars }) => {
+      try {
+        const qs = new URLSearchParams({
+          taskId: task_id,
+          heading,
+          ...(max_chars !== undefined ? { maxChars: String(max_chars) } : {}),
+        });
+        return formatResult(await client.request("GET", `/api/tokensave/section?${qs.toString()}`));
+      } catch (err) {
+        return formatResult({
+          ok: false,
+          error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    },
+  );
+
+  server.tool(
+    "gemini_web_tokensave_auto_plan",
+    "零 AGY Token 智能路由预检器（/gemini-web-tokensave-auto）：检测当前会话上下文水位（绿/黄/红三段缓存保护）、Git 仓库与 diff 规模、多模态文件特征及任务原型，确定性返回应使用 native_agy / main / mk1 / mk2 / goal 哪一子模式与最优参数。",
+    {
+      goal: z.string().min(1).describe("用户的任务描述"),
+      workspace_root: z.string().optional().describe("当前工作区根目录绝对路径"),
+      conversation_id: z.string().optional().describe("当前 AGY 会话 ID（用于零 Token 测量当前上下文水位与缓存风险区）"),
+      context_paths: z.array(z.string()).optional().describe("可选目标文件/目录路径列表"),
+      git_diff_paths: z.array(z.string()).optional().describe("可选多工具仓库中需检查 diff 的相对子目录列表"),
+    },
+    async (args) => {
+      try {
+        return formatResult(
+          await client.request("POST", "/api/tokensave/classify", {
+            goal: args.goal,
+            ...(args.workspace_root ? { workspaceRoot: args.workspace_root } : {}),
+            ...(args.conversation_id ? { conversationId: args.conversation_id } : {}),
+            ...(args.context_paths ? { contextPaths: args.context_paths } : {}),
+            ...(args.git_diff_paths ? { gitDiffPaths: args.git_diff_paths } : {}),
+          }),
+        );
+      } catch (err) {
+        return formatResult({
+          ok: false,
+          error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    },
+  );
+
+  server.tool(
+    "gemini_web_tokensave_goal_step",
+    "双脑证据闭环状态机工具（/gemini-web-tokensave-goal）：管理 init（初始化目标与客观 Exit Gate）、snapshot（Round 0 基线快照）、record（记录本轮实证验证结果并执行双因子防误杀停滞熔断）、status、rollback（一键无损还原基线）与 stop。",
+    {
+      action: z.enum(["init", "snapshot", "record", "status", "rollback", "stop"]).describe("状态机操作类型"),
+      goal_id: z.string().optional().describe("已存在的 goalId（除 init 外必填）"),
+      goal: z.string().optional().describe("init 必填：不可变目标描述"),
+      workspace_root: z.string().optional().describe("init 必填：工作区根目录绝对路径"),
+      exit_criteria: z.array(z.string()).optional().describe("init 必填：至少 1 条客观可执行的验收标准"),
+      allowed_paths: z.array(z.string()).optional().describe("init 可选：允许修改的相对路径白名单"),
+      max_rounds: z.number().int().min(1).max(6).optional().describe("init 可选：最大修改轮次（默认 4，上限 6）"),
+      files: z.array(z.string()).optional().describe("snapshot 必填：首次修改前需快照的相对路径列表"),
+      kind: z.enum(["edit", "evidence"]).optional().describe("record 可选：edit(修改轮) 或 evidence(纯补证轮，不占停滞计数)"),
+      task_id: z.string().optional().describe("record 可选：关联的 tokensave taskId"),
+      conversation_id: z.string().optional().describe("绑定的 Gemini Web conversationId"),
+      changed_files: z.array(z.string()).optional().describe("record 可选：本轮修改的相对路径列表"),
+      verify_command: z.string().optional().describe("record 可选：本地执行的验证命令"),
+      verify_exit_code: z.number().int().optional().describe("record：真实命令退出码（passed=true 需为 0）"),
+      visual_qa_p0_count: z.number().int().min(0).optional().describe("record：视觉 QA 报告的 P0 阻断数（passed=true 需为 0）"),
+      passed: z.boolean().optional().describe("record：本轮客观验收是否通过"),
+      failed_checks: z.number().int().min(0).optional().describe("record 可选：失败测试项数（用于双因子进展判定）"),
+      passed_checks: z.number().int().min(0).optional().describe("record 可选：通过测试项数"),
+      error_tail: z.string().optional().describe("record 可选：失败日志尾部（<=4KB）"),
+      need_files: z.array(z.string()).optional().describe("record 可选：云端请求的补证文件列表"),
+      notes: z.string().optional().describe("record 可选：本地审校或探针实测补充说明"),
+    },
+    async (args) => {
+      try {
+        if (args.action === "status") {
+          if (!args.goal_id) throw new Error("status 操作缺少 goal_id");
+          return formatResult(await client.request("GET", `/api/tokensave/goal/${encodeURIComponent(args.goal_id)}`));
+        }
+        return formatResult(
+          await client.request("POST", `/api/tokensave/goal/${args.action}`, args),
         );
       } catch (err) {
         return formatResult({

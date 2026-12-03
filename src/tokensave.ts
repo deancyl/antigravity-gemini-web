@@ -1,7 +1,10 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import {
   assertInsideBaseDir,
   BridgePaths,
@@ -13,18 +16,26 @@ import {
 } from "./storage.js";
 import {
   AskResult,
+  BridgeConfig,
   BridgeError,
   InteractionMode,
   TaskRecord,
+  ThinkingLevel,
   TokenSaveApplyResult,
   TokenSaveAuditIssue,
   TokenSaveAuditResult,
   TokenSaveBundleReport,
   TokenSaveDiffEntry,
   TokenSaveDigest,
+  TokenSaveGitDiffMeta,
+  TokenSaveGitDiffMode,
+  TokenSaveHandoffMeta,
   TokenSaveHeading,
   TokenSaveLedger,
   TokenSaveModePreference,
+  TokenSaveOutputFormat,
+  TokenSavePackZipOption,
+  TokenSavePriority,
   TokenSaveStagedFile,
   TokenSaveTaskType,
 } from "./types.js";
@@ -45,18 +56,29 @@ const EXCLUDED_DIRS = new Set([
   ".vscode",
   "logs",
   "profiles",
+  ".godot",
+  ".import",
+  ".gradle",
+  "Library",
+  "Temp",
+  "Obj",
+  ".expo",
 ]);
 
 const DIRECT_UPLOAD_EXTS = new Set([
   ".pdf",
   ".docx",
+  ".doc",
   ".xlsx",
+  ".xls",
   ".pptx",
   ".csv",
+  ".rtf",
   ".png",
   ".jpg",
   ".jpeg",
   ".webp",
+  ".zip",
 ]);
 
 const TEXT_CODE_EXTS = new Set([
@@ -107,6 +129,24 @@ const TEXT_CODE_EXTS = new Set([
   ".patch",
   ".graphql",
   ".prisma",
+  ".gd",
+  ".tscn",
+  ".tres",
+  ".godot",
+  ".gdshader",
+  ".glsl",
+  ".wgsl",
+  ".hlsl",
+  ".vert",
+  ".frag",
+  ".shader",
+  ".lua",
+  ".dart",
+  ".swift",
+  ".kts",
+  ".gradle",
+  ".proto",
+  ".cmake",
 ]);
 
 const SENSITIVE_NAME_PATTERNS: RegExp[] = [
@@ -175,6 +215,326 @@ export function writeTextAtomic(filePath: string, content: string): void {
     fs.closeSync(fd);
   }
   fs.renameSync(tmpPath, filePath);
+}
+
+function writeBufferAtomic(filePath: string, data: Buffer): void {
+  ensureDir(path.dirname(filePath));
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const fd = fs.openSync(tmpPath, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Zero-dependency standard ZIP builder (DEFLATE method 8) with UTF-8 filenames.
+ */
+export function buildZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const cleanName = entry.name.replace(/\\/g, "/").replace(/^\/+/, "");
+    const nameBuf = Buffer.from(cleanName, "utf8");
+    const raw = entry.data;
+    const deflated = zlib.deflateRawSync(raw);
+    const useDeflate = deflated.length < raw.length;
+    const method = useDeflate ? 8 : 0;
+    const body = useDeflate ? deflated : raw;
+    const crc = crc32(raw);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(body.length, 18);
+    localHeader.writeUInt32LE(raw.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, body);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(body.length, 20);
+    centralHeader.writeUInt32LE(raw.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + body.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+/**
+ * Zero-dependency ZIP reader parsing Central Directory (supports STORE=0 and DEFLATE=8)
+ * with ZIP-bomb guards (entry count, single-file and total uncompressed byte caps).
+ */
+export function readZipEntries(
+  zipBuf: Buffer,
+  limits?: { maxEntries?: number; maxSingleBytes?: number; maxTotalBytes?: number },
+): Array<{ name: string; data: Buffer }> {
+  const maxEntries = limits?.maxEntries ?? 500;
+  const maxSingleBytes = limits?.maxSingleBytes ?? 2 * 1024 * 1024;
+  const maxTotalBytes = limits?.maxTotalBytes ?? 10 * 1024 * 1024;
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end
+  const minOffset = Math.max(0, zipBuf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= minOffset; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new BridgeError("INVALID_INPUT", "无效的 ZIP 文件（未找到中央目录结束标记 EOCD）");
+  }
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > maxEntries) {
+    throw new BridgeError("INVALID_INPUT", `ZIP 文件条目数超限 (${totalEntries} > ${maxEntries})，已拒绝解压`);
+  }
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const results: Array<{ name: string; data: Buffer }> = [];
+
+  let ptr = cdOffset;
+  let totalUncomp = 0;
+  for (let i = 0; i < totalEntries && ptr + 46 <= zipBuf.length; i++) {
+    if (zipBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+    const method = zipBuf.readUInt16LE(ptr + 10);
+    const compSize = zipBuf.readUInt32LE(ptr + 20);
+    const uncompSize = zipBuf.readUInt32LE(ptr + 24);
+    const nameLen = zipBuf.readUInt16LE(ptr + 28);
+    const extraLen = zipBuf.readUInt16LE(ptr + 30);
+    const commentLen = zipBuf.readUInt16LE(ptr + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(ptr + 42);
+    const name = zipBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString("utf8");
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith("/")) continue; // directory entry
+    if (uncompSize > maxSingleBytes) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `ZIP 条目 ${name} 解压体积超限 (${uncompSize} > ${maxSingleBytes} bytes)，疑似 ZIP 炸弹已拦截`,
+      );
+    }
+    if (totalUncomp + uncompSize > maxTotalBytes) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `ZIP 累计解压体积超限 (> ${maxTotalBytes} bytes)，已拦截`,
+      );
+    }
+    if (localHeaderOffset + 30 > zipBuf.length) continue;
+    if (zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+    const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    if (dataStart + compSize > zipBuf.length) continue;
+    const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+
+    let data: Buffer;
+    if (method === 0) {
+      if (compSlice.length > maxSingleBytes) {
+        throw new BridgeError("INVALID_INPUT", `ZIP 条目 ${name} 实际体积超限，已拦截`);
+      }
+      data = Buffer.from(compSlice);
+    } else if (method === 8) {
+      try {
+        data = zlib.inflateRawSync(compSlice, { maxOutputLength: maxSingleBytes });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new BridgeError("INVALID_INPUT", `ZIP 条目 ${name} 解压失败或超限: ${msg}`);
+      }
+    } else {
+      continue; // unsupported compression method
+    }
+    totalUncomp += data.length;
+    if (totalUncomp > maxTotalBytes) {
+      throw new BridgeError("INVALID_INPUT", `ZIP 实际累计解压体积超限 (> ${maxTotalBytes} bytes)，已拦截`);
+    }
+    results.push({ name, data });
+  }
+  return results;
+}
+
+/**
+ * Safely extract text/code files from a Task-generated ZIP archive into stagedDir.
+ * Enforces Zip-Slip guard, Windows reserved names, excluded dirs, sensitive file blocking,
+ * single-top-folder unwrapping, and size/count caps.
+ */
+export function extractSafeZipToStage(
+  zipPath: string,
+  stagedDir: string,
+): { staged: TokenSaveStagedFile[]; issues: TokenSaveAuditIssue[] } {
+  const issues: TokenSaveAuditIssue[] = [];
+  const staged: TokenSaveStagedFile[] = [];
+  const maxFiles = 200;
+  const maxTotalBytes = 10 * 1024 * 1024;
+  const maxSingleBytes = 1024 * 1024;
+
+  let rawEntries: Array<{ name: string; data: Buffer }>;
+  try {
+    rawEntries = readZipEntries(fs.readFileSync(zipPath));
+  } catch (err) {
+    issues.push({
+      severity: "warn",
+      code: "ZIP_EXTRACT_FAILED",
+      file: path.basename(zipPath),
+      message: `无法解析下载的 ZIP 归档: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    return { staged, issues };
+  }
+
+  // Detect common single top-level wrapper folder (e.g. "project-fixed/src/a.ts") across valid entries
+  const normalizedRaw = rawEntries.map((e) => ({
+    rawName: e.name.replace(/\\/g, "/"),
+    data: e.data,
+  }));
+  const firstSegments = new Set<string>();
+  let validForWrapperCount = 0;
+  let allValidHaveSubdir = true;
+  for (const item of normalizedRaw) {
+    const cleaned = item.rawName.replace(/^\.\/+/, "");
+    if (!cleaned || cleaned.startsWith("/") || cleaned.includes("..") || cleaned.startsWith("__MACOSX/")) {
+      continue;
+    }
+    validForWrapperCount += 1;
+    const idx = cleaned.indexOf("/");
+    if (idx <= 0) {
+      allValidHaveSubdir = false;
+      break;
+    }
+    firstSegments.add(cleaned.slice(0, idx));
+  }
+  const stripPrefix =
+    validForWrapperCount > 0 && allValidHaveSubdir && firstSegments.size === 1
+      ? `${[...firstSegments][0]}/`
+      : "";
+
+  let totalBytes = 0;
+  for (const item of normalizedRaw) {
+    if (staged.length >= maxFiles) {
+      issues.push({
+        severity: "warn",
+        code: "ZIP_FILE_COUNT_LIMIT",
+        file: path.basename(zipPath),
+        message: `ZIP 内文件数超过安全上限 (${maxFiles})，已截断剩余条目。`,
+      });
+      break;
+    }
+    let relCandidate = item.rawName.replace(/^\.\/+/, "");
+    if (stripPrefix && relCandidate.startsWith(stripPrefix)) {
+      relCandidate = relCandidate.slice(stripPrefix.length);
+    }
+    let safeRel: string;
+    try {
+      safeRel = validateRelativeStagePath(relCandidate);
+    } catch (err) {
+      issues.push({
+        severity: "error",
+        code: "UNSAFE_ZIP_PATH",
+        file: item.rawName,
+        message: `ZIP 条目路径不安全（已阻断）: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      continue;
+    }
+
+    const segs = safeRel.split("/");
+    if (segs.some((s) => EXCLUDED_DIRS.has(s) || s === "__MACOSX")) continue;
+    if (isSensitiveFile(safeRel, true)) {
+      issues.push({
+        severity: "warn",
+        code: "ZIP_SENSITIVE_SKIPPED",
+        file: safeRel,
+        message: `ZIP 内敏感文件已自动跳过: ${safeRel}`,
+      });
+      continue;
+    }
+    if (item.data.length === 0 || item.data.length > maxSingleBytes) continue;
+    if (totalBytes + item.data.length > maxTotalBytes) break;
+
+    // Skip binary blobs inside zip
+    let hasNullByte = false;
+    const probeLen = Math.min(item.data.length, 4096);
+    for (let k = 0; k < probeLen; k++) {
+      if (item.data[k] === 0) {
+        hasNullByte = true;
+        break;
+      }
+    }
+    const ext = path.extname(safeRel).toLowerCase();
+    if (hasNullByte || (!TEXT_CODE_EXTS.has(ext) && ext !== "")) continue;
+
+    const text = decodeBufferSafe(item.data);
+    const stagedPath = assertInsideBaseDir(stagedDir, path.join(stagedDir, safeRel));
+    writeTextAtomic(stagedPath, text);
+    totalBytes += item.data.length;
+    staged.push({
+      relativePath: safeRel,
+      stagedPath,
+      bytes: Buffer.byteLength(text, "utf8"),
+      lines: text.split(/\r?\n/).length,
+      kind: "file",
+      source: "download_zip",
+    });
+  }
+
+  return { staged, issues };
 }
 
 /**
@@ -263,10 +623,71 @@ function matchesSimpleExclude(relPath: string, excludeGlobs: string[]): boolean 
   return false;
 }
 
+export function resolveTokenSaveModelDefaults(options: {
+  actualMode: InteractionMode;
+  explicitModel?: string;
+  explicitThinkingLevel?: ThinkingLevel;
+  hasAttachments?: boolean;
+  priority?: TokenSavePriority;
+  config?: Partial<BridgeConfig>;
+}): {
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+} {
+  const explicitModel = options.explicitModel?.trim() || undefined;
+  const explicitThinking = options.explicitThinkingLevel;
+  const priority: TokenSavePriority = options.priority ?? "balanced";
+
+  if (options.actualMode === "chat") {
+    // Empirical rule: Gemini Web 4 Neon ("Deeper analysis") stalls indefinitely in <pending-response>
+    // when Chat mode uploads attachments (.md/.png). Use Auto for Chat+Attachments unless user explicitly overrides,
+    // and use 4 Neon + High thinking level (or Low under priority="speed") for attachment-free Chat tasks.
+    if (options.hasAttachments && !explicitModel) {
+      return {
+        model: "Auto",
+        thinkingLevel: undefined,
+      };
+    }
+    const defaultChatModel = options.config?.tokenSaveDefaultChatModel?.trim() || "Deeper analysis";
+    const defaultChatThinking: ThinkingLevel =
+      priority === "speed"
+        ? "low"
+        : (options.config?.tokenSaveDefaultChatThinkingLevel ?? "high");
+    const resolvedModel = explicitModel ?? defaultChatModel;
+    const isNeonTarget = /deeper analysis|neon/i.test(resolvedModel);
+    return {
+      model: resolvedModel,
+      thinkingLevel: explicitThinking ?? (isNeonTarget ? defaultChatThinking : undefined),
+    };
+  }
+
+  if (options.actualMode === "task") {
+    const defaultTaskModel = options.config?.tokenSaveDefaultTaskModel?.trim() || "Deeper analysis";
+    return {
+      model: explicitModel ?? defaultTaskModel,
+      thinkingLevel: explicitThinking,
+    };
+  }
+
+  return {
+    model: explicitModel,
+    thinkingLevel: explicitThinking,
+  };
+}
+
 export function resolveTokenSaveRoute(options: {
   taskType: TokenSaveTaskType;
   requestedMode?: TokenSaveModePreference;
+  priority?: TokenSavePriority;
   hasContextFiles?: boolean;
+  hasZipAttachment?: boolean;
+  bundleBytes?: number;
+  bundleFileCount?: number;
+  directFileCount?: number;
+  diffChangedLines?: number;
+  hasExtraContextPaths?: boolean;
+  extractFiles?: boolean;
+  previousConversationMode?: InteractionMode;
 }): {
   primaryMode: InteractionMode;
   fallbackToChatAllowed: boolean;
@@ -281,51 +702,739 @@ export function resolveTokenSaveRoute(options: {
     };
   }
 
-  switch (options.taskType) {
-    case "summarize":
-    case "transform":
+  if (options.hasZipAttachment) {
+    return {
+      primaryMode: "task",
+      fallbackToChatAllowed: true,
+      reason: "auto_zip_artifact_task",
+    };
+  }
+
+  const priority: TokenSavePriority = options.priority ?? "balanced";
+  const hasAttachments = Boolean(options.hasContextFiles);
+  const bundleBytes = typeof options.bundleBytes === "number" && Number.isFinite(options.bundleBytes)
+    ? Math.max(0, options.bundleBytes)
+    : 0;
+  const bundleFileCount =
+    typeof options.bundleFileCount === "number" && Number.isFinite(options.bundleFileCount)
+      ? Math.max(0, options.bundleFileCount)
+      : 0;
+  const directFileCount =
+    typeof options.directFileCount === "number" && Number.isFinite(options.directFileCount)
+      ? Math.max(0, options.directFileCount)
+      : 0;
+  const totalFileCount = bundleFileCount + directFileCount;
+  const extractFiles = options.extractFiles === true;
+
+  // Conversation continuity: preserve existing thread mode when continuing a session
+  // unless quality priority demands task for newly attached heavy context.
+  if (
+    options.previousConversationMode === "chat" ||
+    options.previousConversationMode === "task"
+  ) {
+    const upgradeChatToTask =
+      options.previousConversationMode === "chat" &&
+      priority === "quality" &&
+      hasAttachments &&
+      bundleBytes > 40 * 1024;
+    if (!upgradeChatToTask) {
       return {
-        primaryMode: "chat",
-        fallbackToChatAllowed: false,
-        reason: `auto_${options.taskType}_fast_chat`,
+        primaryMode: options.previousConversationMode,
+        fallbackToChatAllowed: options.previousConversationMode === "task",
+        reason: `auto_continue_prev_${options.previousConversationMode}`,
       };
+    }
+  }
+
+  switch (options.taskType) {
     case "research":
       return {
-        primaryMode: options.hasContextFiles ? "task" : "deep_research",
+        primaryMode: hasAttachments ? "task" : "deep_research",
         fallbackToChatAllowed: true,
-        reason: options.hasContextFiles
+        reason: hasAttachments
           ? "auto_research_with_local_files_via_task"
           : "auto_research_web_deep_research",
       };
-    case "code":
+
+    case "review": {
+      if (priority === "quality") {
+        return {
+          primaryMode: "task",
+          fallbackToChatAllowed: true,
+          reason: "auto_review_quality_task_neon",
+        };
+      }
+      const isMediumPureDiff =
+        typeof options.diffChangedLines === "number" &&
+        Number.isFinite(options.diffChangedLines) &&
+        options.diffChangedLines < 500 &&
+        !options.hasExtraContextPaths;
+      if (isMediumPureDiff) {
+        return {
+          primaryMode: "chat",
+          fallbackToChatAllowed: false,
+          reason: "auto_review_medium_diff_fast_chat",
+        };
+      }
+      if (priority === "speed" && bundleBytes <= 60 * 1024) {
+        return {
+          primaryMode: "chat",
+          fallbackToChatAllowed: false,
+          reason: "auto_review_speed_fast_chat",
+        };
+      }
+      return {
+        primaryMode: "task",
+        fallbackToChatAllowed: true,
+        reason: "auto_review_prefer_task",
+      };
+    }
+
+    case "visual_qa": {
+      const hasHeavyCodeBundle = bundleFileCount > 0 && bundleBytes > 40 * 1024;
+      if (priority === "quality" || hasHeavyCodeBundle) {
+        return {
+          primaryMode: "task",
+          fallbackToChatAllowed: true,
+          reason: hasHeavyCodeBundle
+            ? "auto_visual_qa_heavy_code_bundle_task"
+            : "auto_visual_qa_quality_task",
+        };
+      }
+      return {
+        primaryMode: "chat",
+        fallbackToChatAllowed: false,
+        reason: "auto_visual_qa_fast_chat",
+      };
+    }
+
+    case "summarize": {
+      const isLargeBundle = bundleBytes > 120 * 1024 || totalFileCount > 10;
+      if (priority === "quality" || (priority !== "speed" && isLargeBundle)) {
+        return {
+          primaryMode: "task",
+          fallbackToChatAllowed: true,
+          reason: isLargeBundle
+            ? "auto_summarize_large_bundle_task"
+            : "auto_summarize_quality_task",
+        };
+      }
+      return {
+        primaryMode: "chat",
+        fallbackToChatAllowed: false,
+        reason: "auto_summarize_fast_chat",
+      };
+    }
+
+    case "transform": {
+      const isLargeBundle = bundleBytes > 80 * 1024 || totalFileCount > 8;
+      if (extractFiles || priority === "quality" || (priority !== "speed" && isLargeBundle)) {
+        return {
+          primaryMode: "task",
+          fallbackToChatAllowed: true,
+          reason: extractFiles
+            ? "auto_transform_extract_files_task"
+            : isLargeBundle
+              ? "auto_transform_large_bundle_task"
+              : "auto_transform_quality_task",
+        };
+      }
+      return {
+        primaryMode: "chat",
+        fallbackToChatAllowed: false,
+        reason: "auto_transform_fast_chat",
+      };
+    }
+
+    case "code": {
+      if (
+        priority === "speed" &&
+        !extractFiles &&
+        (!hasAttachments || (bundleBytes <= 15 * 1024 && totalFileCount <= 1))
+      ) {
+        return {
+          primaryMode: "chat",
+          fallbackToChatAllowed: false,
+          reason: "auto_code_speed_small_chat",
+        };
+      }
+      return {
+        primaryMode: "task",
+        fallbackToChatAllowed: true,
+        reason: "auto_code_prefer_task",
+      };
+    }
+
+    case "handoff": {
+      if (priority === "speed" && !extractFiles && bundleBytes > 0 && bundleBytes <= 15 * 1024) {
+        return {
+          primaryMode: "chat",
+          fallbackToChatAllowed: false,
+          reason: "auto_handoff_speed_small_chat",
+        };
+      }
+      return {
+        primaryMode: "task",
+        fallbackToChatAllowed: true,
+        reason: "auto_handoff_prefer_task",
+      };
+    }
+
     case "analyze":
     case "draft":
     case "general":
-    default:
+    default: {
+      // Pure text (no attachments) & no file extraction: Chat + 4 Neon + High matches Task depth
+      // while preserving scarce Pro Task quota.
+      if (!hasAttachments && !extractFiles) {
+        return {
+          primaryMode: "chat",
+          fallbackToChatAllowed: false,
+          reason: `auto_${options.taskType}_text_only_chat_neon`,
+        };
+      }
+      if (
+        priority === "speed" &&
+        !extractFiles &&
+        bundleBytes <= 25 * 1024 &&
+        totalFileCount <= 3
+      ) {
+        return {
+          primaryMode: "chat",
+          fallbackToChatAllowed: false,
+          reason: `auto_${options.taskType}_speed_small_chat`,
+        };
+      }
       return {
         primaryMode: "task",
         fallbackToChatAllowed: true,
         reason: `auto_${options.taskType}_prefer_task`,
       };
+    }
   }
+}
+
+export interface HandoffBuildResult {
+  handoffPath: string;
+  conversationId: string;
+  turnsIncluded: number;
+  artifactsCount: number;
+  bytes: number;
+  truncated: boolean;
+  artifactInlined?: string;
+  estimatedTokens: number;
+}
+
+export interface GitDiffBuildResult {
+  gitDiffPath: string;
+  diffMode: TokenSaveGitDiffMode;
+  changedFiles: string[];
+  changedLines: number;
+  skippedFiles: Array<{ path: string; reason: string }>;
+  bytes: number;
+  truncated: boolean;
+  paths?: string[];
+  estimatedTokens: number;
+}
+
+export function runGitSafe(repoRoot: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+  const proc = spawnSync("git", args, {
+    cwd: repoRoot,
+    encoding: "buffer",
+    timeout: 8000,
+    windowsHide: true,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  const stdout = decodeBufferSafe(proc.stdout);
+  const stderr = decodeBufferSafe(proc.stderr);
+  return { ok: proc.status === 0 && !proc.error, stdout, stderr };
+}
+
+/**
+ * mk1: 0-AGY-Token local handoff builder.
+ * Reads ONLY compact `transcript.jsonl` (never `transcript_full.jsonl`), strips bulky tool outputs,
+ * collects workspace artifacts & optional `git status/diff --stat`, and writes `HANDOFF.md`.
+ */
+export function buildTranscriptHandoff(options: {
+  conversationId: string;
+  maxTurns?: number;
+  brainRoot?: string;
+  repoRoot?: string;
+  goalAnchor?: string;
+  ruledOut?: string[];
+  outDir: string;
+}): HandoffBuildResult {
+  const rawConvId = options.conversationId.trim();
+  if (!rawConvId || rawConvId.includes("..") || /[\\/:*?"<>|]/.test(rawConvId)) {
+    throw new BridgeError("INVALID_INPUT", `非法的 conversationId: ${options.conversationId}`);
+  }
+  const safeConvId = sanitizeSegment(rawConvId);
+  const brainRoot = path.resolve(
+    options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+  );
+  const convDir = assertInsideBaseDir(brainRoot, path.join(brainRoot, safeConvId));
+  const transcriptPath = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
+  if (!fs.existsSync(transcriptPath) || !fs.statSync(transcriptPath).isFile()) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      `未找到会话精简日志 transcript.jsonl: ${transcriptPath}`,
+    );
+  }
+
+  // Bounded tail read (max 2MB) to avoid OOM on huge sessions
+  const stat = fs.statSync(transcriptPath);
+  const maxReadBytes = 2 * 1024 * 1024;
+  let rawText = "";
+  if (stat.size <= maxReadBytes) {
+    rawText = readTextUtf8Sig(transcriptPath);
+  } else {
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      const buf = Buffer.alloc(maxReadBytes);
+      const readLen = fs.readSync(fd, buf, 0, maxReadBytes, stat.size - maxReadBytes);
+      rawText = decodeBufferSafe(buf.subarray(0, readLen));
+      const firstNl = rawText.indexOf("\n");
+      if (firstNl >= 0) rawText = rawText.slice(firstNl + 1);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  const maxTurns = Math.min(30, Math.max(2, options.maxTurns ?? 12));
+  const exchanges: Array<{ role: "USER" | "ASSISTANT"; text: string; tools?: string[] }> = [];
+  const touchedWorkspaceFiles: string[] = [];
+  const seenWorkspaceFiles = new Set<string>();
+
+  const recordWorkspacePath = (rawCandidate: string): void => {
+    const cleaned = rawCandidate.trim().replace(/^["']+|["']+$/g, "").replace(/\\\\/g, "\\");
+    if (!cleaned || cleaned.length > 320) return;
+    if (isSensitiveFile(cleaned, true)) return;
+    const key = cleaned.toLowerCase();
+    if (seenWorkspaceFiles.has(key)) return;
+    seenWorkspaceFiles.add(key);
+    touchedWorkspaceFiles.push(cleaned);
+  };
+
+  for (const line of rawText.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (rec.type === "USER_INPUT" && typeof rec.content === "string") {
+      const reqMatch = rec.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+      const clean = (reqMatch ? reqMatch[1] : rec.content).trim();
+      if (clean) {
+        exchanges.push({
+          role: "USER",
+          text: clean,
+        });
+      }
+    } else if (rec.type === "PLANNER_RESPONSE") {
+      const text = typeof rec.content === "string" ? rec.content.trim() : "";
+      const rawCalls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
+      const toolCalls = rawCalls
+        .map((t) => (t && typeof t === "object" && "name" in t ? String((t as { name: unknown }).name) : ""))
+        .filter(Boolean);
+      for (const tc of rawCalls) {
+        if (!tc || typeof tc !== "object") continue;
+        const name = String((tc as { name?: unknown }).name || "");
+        const args = (tc as { args?: Record<string, unknown> }).args;
+        if (!args || typeof args !== "object") continue;
+        if (name === "write_file" || name === "edit_file") {
+          const p = args.Path ?? args.path;
+          if (typeof p === "string") recordWorkspacePath(p);
+        } else if (name === "mcp_agy-fast_fast_apply_edits") {
+          const cwdStr = typeof args.cwd === "string" ? args.cwd.replace(/^["']+|["']+$/g, "").replace(/\\\\/g, "\\") : "";
+          const editsRaw = typeof args.edits === "string" ? args.edits : "";
+          if (editsRaw) {
+            try {
+              const parsedEdits = JSON.parse(editsRaw) as Array<{ path?: string }>;
+              if (Array.isArray(parsedEdits)) {
+                for (const ed of parsedEdits) {
+                  if (typeof ed?.path === "string") {
+                    recordWorkspacePath(cwdStr ? path.join(cwdStr, ed.path) : ed.path);
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed edits json
+            }
+          }
+        }
+      }
+      if (text) {
+        exchanges.push({
+          role: "ASSISTANT",
+          text,
+          ...(toolCalls.length > 0 ? { tools: toolCalls } : {}),
+        });
+      } else if (toolCalls.length > 0) {
+        exchanges.push({
+          role: "ASSISTANT",
+          text: `[Tools invoked: ${toolCalls.join(", ")}]`,
+          tools: toolCalls,
+        });
+      }
+    }
+  }
+
+  let anyTruncated = false;
+  const recentRaw = exchanges.slice(-maxTurns * 2);
+  const recent = recentRaw.map((item, idx) => {
+    const isLatestWindow = idx >= Math.max(0, recentRaw.length - 4);
+    const limit =
+      item.role === "USER"
+        ? isLatestWindow
+          ? 2000
+          : 1000
+        : isLatestWindow
+          ? 2800
+          : 1200;
+    if (item.text.length > limit) {
+      anyTruncated = true;
+      return { ...item, text: `${item.text.slice(0, limit)}...(truncated)` };
+    }
+    return item;
+  });
+
+  // Collect markdown artifacts in conversation root
+  const artifacts: Array<{ name: string; bytes: number; heading: string; mtimeMs: number; absPath: string }> = [];
+  if (fs.existsSync(convDir)) {
+    for (const entry of fs.readdirSync(convDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+      if (entry.name.toLowerCase() === "handoff.md") continue;
+      const fp = path.join(convDir, entry.name);
+      try {
+        const st = fs.statSync(fp);
+        const head = readTextUtf8Sig(fp).split(/\r?\n/).find((l) => l.trim().startsWith("#")) || "";
+        artifacts.push({
+          name: entry.name,
+          bytes: st.size,
+          heading: head.trim().slice(0, 120),
+          mtimeMs: st.mtimeMs,
+          absPath: fp,
+        });
+      } catch {
+        // ignore unreadable artifact
+      }
+    }
+  }
+
+  // Pick 1 primary artifact to inline summary (prefer walkthrough.md, else latest modified .md)
+  let artifactInlined: string | undefined;
+  let inlinedArtifactExcerpt = "";
+  if (artifacts.length > 0) {
+    const preferred =
+      artifacts.find((a) => a.name.toLowerCase() === "walkthrough.md") ??
+      [...artifacts].sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
+    if (preferred) {
+      try {
+        const rawArt = readTextUtf8Sig(preferred.absPath).trim();
+        if (rawArt) {
+          const maxArtChars = 3200;
+          if (rawArt.length > maxArtChars) {
+            inlinedArtifactExcerpt = `${rawArt.slice(0, maxArtChars)}\n\n... [artifact summary truncated at ${maxArtChars} chars] ...`;
+          } else {
+            inlinedArtifactExcerpt = rawArt;
+          }
+          artifactInlined = preferred.name;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const md: string[] = [
+    "# Antigravity Session Handoff Package (mk1)",
+    "",
+    `- Source Conversation ID: \`${safeConvId}\``,
+    `- Generated At: ${new Date().toISOString()}`,
+    `- Recent Events Included: ${recent.length} (from compact \`transcript.jsonl\`, excluding raw tool dumps)`,
+    "",
+  ];
+
+  if (options.goalAnchor && options.goalAnchor.trim()) {
+    md.push("## Immutable Goal Anchor (Do Not Drift)");
+    md.push(options.goalAnchor.trim());
+    md.push("");
+  }
+
+  if (options.ruledOut && options.ruledOut.length > 0) {
+    md.push("## Ruled-Out Hypotheses (Do Not Repeat)");
+    for (const item of options.ruledOut.map((s) => s.trim()).filter(Boolean)) {
+      md.push(`- ${item}`);
+    }
+    md.push("");
+  }
+
+  if (artifacts.length > 0) {
+    md.push("## Conversation Artifacts");
+    for (const a of artifacts) {
+      md.push(`- \`${a.name}\` (${a.bytes} bytes)${a.heading ? ` — ${a.heading}` : ""}`);
+    }
+    md.push("");
+  }
+
+  if (artifactInlined && inlinedArtifactExcerpt) {
+    md.push(`## Latest Core Artifact Summary (\`${artifactInlined}\`)`);
+    md.push(inlinedArtifactExcerpt);
+    md.push("");
+  }
+
+  if (touchedWorkspaceFiles.length > 0) {
+    const recentFiles = touchedWorkspaceFiles.slice(-20);
+    md.push("## Recent Workspace Files");
+    for (const fp of recentFiles) {
+      md.push(`- \`${fp}\``);
+    }
+    md.push("");
+  }
+
+  if (options.repoRoot && fs.existsSync(options.repoRoot)) {
+    const repoAbs = path.resolve(options.repoRoot);
+    const st = runGitSafe(repoAbs, ["status", "--short"]);
+    const df = runGitSafe(repoAbs, ["diff", "--stat"]);
+    if (st.ok || df.ok) {
+      md.push("## Workspace Git Snapshot");
+      if (st.ok && st.stdout.trim()) {
+        md.push("### git status --short");
+        md.push("```text");
+        md.push(st.stdout.trim().slice(0, 4000));
+        md.push("```");
+      }
+      if (df.ok && df.stdout.trim()) {
+        md.push("### git diff --stat");
+        md.push("```text");
+        md.push(df.stdout.trim().slice(0, 4000));
+        md.push("```");
+      }
+      md.push("");
+    }
+  }
+
+  md.push("## Recent Conversation Timeline");
+  for (let i = 0; i < recent.length; i++) {
+    const item = recent[i];
+    md.push(`### ${i + 1}. ${item.role}`);
+    md.push(item.text);
+    md.push("");
+  }
+
+  const content = md.join("\n");
+  ensureDir(options.outDir);
+  const handoffPath = path.join(options.outDir, "HANDOFF.md");
+  writeTextAtomic(handoffPath, content);
+
+  return {
+    handoffPath,
+    conversationId: safeConvId,
+    turnsIncluded: recent.length,
+    artifactsCount: artifacts.length,
+    bytes: Buffer.byteLength(content, "utf8"),
+    truncated: anyTruncated,
+    ...(artifactInlined ? { artifactInlined } : {}),
+    estimatedTokens: estimateTokens(content),
+  };
+}
+
+/**
+ * mk2: 0-AGY-Token local git diff extractor with automatic secret-file scrubbing.
+ * Enables cross-quota Code Review (Antigravity writes -> Gemini Web 4 Neon reviews).
+ */
+export function buildGitDiffBundle(options: {
+  repoRoot: string;
+  diffMode?: TokenSaveGitDiffMode;
+  outDir: string;
+  maxKb?: number;
+  pathspecs?: string[];
+}): GitDiffBuildResult {
+  const repoAbs = path.resolve(options.repoRoot);
+  if (!fs.existsSync(repoAbs) || !fs.statSync(repoAbs).isDirectory()) {
+    throw new BridgeError("INVALID_INPUT", `git_diff_repo 目录不存在: ${repoAbs}`);
+  }
+  const cleanPaths = (options.pathspecs ?? [])
+    .map((p) => p.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+    .filter((p) => p.length > 0 && !p.startsWith("-") && !p.split("/").includes(".."));
+  const pathspecArgs = cleanPaths.length > 0 ? ["--", ...cleanPaths] : [];
+
+  const diffMode: TokenSaveGitDiffMode = options.diffMode ?? "all";
+  let diffRes: { ok: boolean; stdout: string; stderr: string };
+  if (diffMode === "staged") {
+    diffRes = runGitSafe(repoAbs, ["diff", "--cached", ...pathspecArgs]);
+  } else if (diffMode === "unstaged") {
+    diffRes = runGitSafe(repoAbs, ["diff", ...pathspecArgs]);
+  } else if (diffMode === "head") {
+    diffRes = runGitSafe(repoAbs, ["diff", "HEAD~1..HEAD", ...pathspecArgs]);
+  } else {
+    diffRes = runGitSafe(repoAbs, ["diff", "HEAD", ...pathspecArgs]);
+    if (!diffRes.ok) {
+      diffRes = runGitSafe(repoAbs, ["diff", ...pathspecArgs]);
+    }
+  }
+
+  if (!diffRes.ok) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      `提取 git diff 失败（请确认 ${repoAbs} 为有效 Git 仓库）: ${diffRes.stderr.slice(0, 240)}`,
+    );
+  }
+
+  const statusRes = runGitSafe(repoAbs, ["status", "--short", ...pathspecArgs]);
+  const rawDiff = diffRes.stdout;
+  const sections = rawDiff.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0);
+  const keptSections: string[] = [];
+  const changedFiles: string[] = [];
+  const skippedFiles: Array<{ path: string; reason: string }> = [];
+
+  let changedLines = 0;
+  for (const sec of sections) {
+    const headerMatch = sec.match(/^diff --git a\/(.+?) b\/(.+?)$/m);
+    const relPath = headerMatch ? headerMatch[2].trim() : "unknown";
+    const sensitiveReason = isSensitiveFile(relPath, true);
+    if (sensitiveReason) {
+      skippedFiles.push({ path: relPath, reason: sensitiveReason });
+      continue;
+    }
+    changedFiles.push(relPath);
+    for (const line of sec.split(/\r?\n/)) {
+      if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) {
+        changedLines += 1;
+      }
+    }
+    keptSections.push(sec);
+  }
+
+  // Include untracked text source files in "all" / "unstaged" modes so newly created files are not missed in review
+  if (diffMode === "all" || diffMode === "unstaged") {
+    const untrackedRes = runGitSafe(repoAbs, ["ls-files", "--others", "--exclude-standard", ...pathspecArgs]);
+    if (untrackedRes.ok && untrackedRes.stdout.trim()) {
+      const untrackedList = untrackedRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/\\/g, "/"))
+        .filter(Boolean);
+      for (const relPath of untrackedList) {
+        if (changedFiles.includes(relPath)) continue;
+        const segments = relPath.split("/");
+        if (segments.some((seg) => EXCLUDED_DIRS.has(seg))) continue;
+        const sensitiveReason = isSensitiveFile(relPath, true);
+        if (sensitiveReason) {
+          skippedFiles.push({ path: relPath, reason: sensitiveReason });
+          continue;
+        }
+        const absPath = path.resolve(repoAbs, relPath);
+        if (!fs.existsSync(absPath)) continue;
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(absPath);
+        } catch {
+          continue;
+        }
+        if (!st.isFile() || st.size === 0 || st.size > 128 * 1024) continue;
+        const ext = path.extname(relPath).toLowerCase();
+        if (!TEXT_CODE_EXTS.has(ext) || isLikelyBinaryFile(absPath)) continue;
+        let text = "";
+        try {
+          text = readTextUtf8Sig(absPath);
+        } catch {
+          continue;
+        }
+        const fileLines = text.split(/\r?\n/);
+        changedFiles.push(relPath);
+        changedLines += fileLines.length;
+        const syntheticDiff = [
+          `diff --git a/${relPath} b/${relPath}`,
+          `new file mode 100644`,
+          `--- /dev/null`,
+          `+++ b/${relPath}`,
+          `@@ -0,0 +1,${fileLines.length} @@`,
+          ...fileLines.map((l) => `+${l}`),
+        ].join("\n");
+        keptSections.push(syntheticDiff);
+      }
+    }
+  }
+
+  const maxBytes = Math.min(1024, Math.max(16, options.maxKb ?? 256)) * 1024;
+  const headerLines = [
+    `# Git Diff Cross-Review Bundle (mk2)`,
+    `# Repo: ${repoAbs}`,
+    `# Mode: ${diffMode}`,
+    ...(cleanPaths.length > 0 ? [`# Scoped Paths: ${cleanPaths.join(", ")}`] : []),
+    `# Changed Files (${changedFiles.length}): ${changedFiles.join(", ") || "(none)"}`,
+    ...(skippedFiles.length > 0
+      ? [`# Auto-Redacted Sensitive Files (${skippedFiles.length}): ${skippedFiles.map((s) => s.path).join(", ")}`]
+      : []),
+    "",
+    "## git status --short",
+    statusRes.ok ? statusRes.stdout.trim() || "(clean)" : "(unavailable)",
+    "",
+    "## Unified Diff",
+    "",
+  ];
+  let combined = headerLines.join("\n") + keptSections.join("\n");
+  let truncated = false;
+  if (Buffer.byteLength(combined, "utf8") > maxBytes) {
+    combined =
+      combined.slice(0, Math.floor(maxBytes * 0.9)) +
+      `\n\n... [git-diff.patch truncated at ${Math.round(maxBytes / 1024)}KB limit] ...\n`;
+    truncated = true;
+  }
+
+  ensureDir(options.outDir);
+  const gitDiffPath = path.join(options.outDir, "git-diff.patch");
+  writeTextAtomic(gitDiffPath, combined);
+
+  return {
+    gitDiffPath,
+    diffMode,
+    changedFiles,
+    changedLines,
+    skippedFiles,
+    bytes: Buffer.byteLength(combined, "utf8"),
+    truncated,
+    ...(cleanPaths.length > 0 ? { paths: cleanPaths } : {}),
+    estimatedTokens: estimateTokens(combined),
+  };
 }
 
 export interface PrepareContextOptions {
   contextPaths?: string[];
   excludeGlobs?: string[];
   maxBundleKb?: number;
+  packZip?: TokenSavePackZipOption;
+  taskType?: TokenSaveTaskType;
+  previousFileHashes?: Record<string, string>;
+  forceReupload?: boolean;
   outDir: string;
+}
+
+function scoreContextFilePriority(displayPath: string): number {
+  const norm = displayPath.toLowerCase().replace(/\\/g, "/");
+  const base = path.posix.basename(norm);
+  if (["package.json", "tsconfig.json", "pyproject.toml", "cargo.toml", "go.mod"].includes(base)) return 10;
+  if (/^(index|main|app|server|daemon|cli)\.(ts|tsx|js|jsx|py|go|rs)$/.test(base)) return 20;
+  if (norm.includes("/src/") || norm.startsWith("src/")) return 30;
+  if (norm.endsWith(".md") && !norm.includes("test")) return 50;
+  if (norm.includes("/test") || norm.includes(".test.") || norm.includes(".spec.")) return 80;
+  if (base.endsWith("-lock.json") || base.endsWith(".lock")) return 95;
+  return 40;
 }
 
 export function prepareContextUpload(options: PrepareContextOptions): TokenSaveBundleReport {
   const rawPaths = options.contextPaths ?? [];
   const excludeGlobs = options.excludeGlobs ?? [];
   const maxBundleBytes = Math.min(2048, Math.max(16, options.maxBundleKb ?? 512)) * 1024;
-  const maxDirectFiles = 6;
-  const maxDirectFileBytes = 20 * 1024 * 1024;
+  // Align with Google Gemini Web app hard cap: max 10 uploaded files per prompt (100MB/file; cap 50MB locally for stability)
+  const MAX_WEB_UPLOAD_FILES = 10;
+  const maxDirectFileBytes = 50 * 1024 * 1024;
 
   const bundledFiles: TokenSaveBundleReport["bundledFiles"] = [];
   const directFiles: TokenSaveBundleReport["directFiles"] = [];
+  const directCandidates: Array<{ resolved: string; displayPath: string; bytes: number }> = [];
   const skippedFiles: TokenSaveBundleReport["skippedFiles"] = [];
   const seenResolved = new Set<string>();
   const textCandidates: Array<{ resolved: string; displayPath: string }> = [];
@@ -357,18 +1466,11 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
 
     const ext = path.extname(resolved).toLowerCase();
     if (DIRECT_UPLOAD_EXTS.has(ext)) {
-      if (directFiles.length >= maxDirectFiles) {
-        skippedFiles.push({
-          path: displayPath,
-          reason: `超出单次直传富媒体文件上限 (${maxDirectFiles})`,
-        });
-        return;
-      }
       if (stat.size > maxDirectFileBytes) {
-        skippedFiles.push({ path: displayPath, reason: "单个直传文件超过 20MB 上限" });
+        skippedFiles.push({ path: displayPath, reason: "单个直传文件超过 50MB 上限" });
         return;
       }
-      directFiles.push({ path: resolved, bytes: stat.size });
+      directCandidates.push({ resolved, displayPath, bytes: stat.size });
       return;
     }
 
@@ -419,6 +1521,57 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     }
   }
 
+  // Prioritize core config/entry/src files ahead of tests/locks so truncation never drops critical code first
+  textCandidates.sort((a, b) => {
+    const diff = scoreContextFilePriority(a.displayPath) - scoreContextFilePriority(b.displayPath);
+    return diff !== 0 ? diff : a.displayPath.localeCompare(b.displayPath);
+  });
+
+  // Compute SHA-256 hashes and deduplicate unchanged files on multi-turn conversation continuation
+  const fileHashes: Record<string, string> = {};
+  const prevHashes = !options.forceReupload ? options.previousFileHashes : undefined;
+  let dedupSkippedCount = 0;
+  const activeTextCandidates: Array<{ resolved: string; displayPath: string; buf: Buffer }> = [];
+  let rawCandidateBytes = 0;
+
+  for (const item of textCandidates) {
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(item.resolved);
+    } catch {
+      skippedFiles.push({ path: item.displayPath, reason: "文本读取失败" });
+      continue;
+    }
+    const sha = crypto.createHash("sha256").update(buf).digest("hex");
+    fileHashes[item.displayPath] = sha;
+    if (prevHashes && prevHashes[item.displayPath] === sha) {
+      dedupSkippedCount += 1;
+      skippedFiles.push({ path: item.displayPath, reason: "续聊未变更（沿用历史会话附件）" });
+      continue;
+    }
+    activeTextCandidates.push({ ...item, buf });
+    rawCandidateBytes += buf.length;
+  }
+
+  const shouldAutoZip =
+    options.packZip === "auto" &&
+    (options.taskType === "code" || options.taskType === "analyze") &&
+    (activeTextCandidates.length >= 8 || rawCandidateBytes > 180 * 1024);
+  const useZip = options.packZip === true || shouldAutoZip;
+
+  // Reserve 1 upload slot when text/code bundle (.md or .zip) will be attached so total uploadFiles never exceeds Gemini Web's 10-file hard limit
+  const maxDirectSlots = activeTextCandidates.length > 0 ? MAX_WEB_UPLOAD_FILES - 1 : MAX_WEB_UPLOAD_FILES;
+  for (const dc of directCandidates) {
+    if (directFiles.length >= maxDirectSlots) {
+      skippedFiles.push({
+        path: dc.displayPath,
+        reason: `超出 Gemini 网页端单次最多 ${MAX_WEB_UPLOAD_FILES} 个附件上限（当前可用直传槽位 ${maxDirectSlots}，建议分批上传）`,
+      });
+      continue;
+    }
+    directFiles.push({ path: dc.resolved, bytes: dc.bytes });
+  }
+
   const chunks: string[] = [];
   let usedBytes = 0;
   let totalInputBytes = 0;
@@ -427,16 +1580,19 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     totalInputBytes += d.bytes;
   }
 
-  for (const item of textCandidates) {
-    let rawText: string;
-    try {
-      rawText = readTextUtf8Sig(item.resolved);
-    } catch {
-      skippedFiles.push({ path: item.displayPath, reason: "文本读取失败" });
+  for (const item of activeTextCandidates) {
+    const rawText = decodeBufferSafe(item.buf).replace(/^\uFEFF/, "");
+    const lines = rawText.split(/\r?\n/);
+    if (useZip) {
+      totalInputBytes += item.buf.length;
+      bundledFiles.push({
+        path: item.displayPath,
+        bytes: item.buf.length,
+        lines: lines.length,
+      });
       continue;
     }
 
-    const lines = rawText.split(/\r?\n/);
     const numbered = lines.map((line, idx) => `${idx + 1}: ${line}`).join("\n");
     const header = `\n=== FILE: ${item.displayPath} (lines 1..${lines.length}) ===\n`;
     const fullSection = `${header}${numbered}\n`;
@@ -476,8 +1632,28 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
 
   const uploadFiles: string[] = directFiles.map((d) => d.path);
   let bundleFilePath: string | undefined;
+  let bundleFormat: "markdown" | "zip" | undefined;
 
-  if (chunks.length > 0) {
+  if (useZip && activeTextCandidates.length > 0) {
+    ensureDir(options.outDir);
+    const zipEntries: Array<{ name: string; data: Buffer }> = [];
+    let zipTotalBytes = 0;
+    const maxZipBytes = 15 * 1024 * 1024;
+    for (const item of activeTextCandidates) {
+      if (zipTotalBytes + item.buf.length > maxZipBytes) {
+        skippedFiles.push({ path: item.displayPath, reason: "超出 ZIP 打包 15MB 上限" });
+        continue;
+      }
+      zipEntries.push({ name: item.displayPath, data: item.buf });
+      zipTotalBytes += item.buf.length;
+    }
+    if (zipEntries.length > 0) {
+      bundleFilePath = path.join(options.outDir, "context-codebase.zip");
+      writeBufferAtomic(bundleFilePath, buildZipBuffer(zipEntries));
+      uploadFiles.unshift(bundleFilePath);
+      bundleFormat = "zip";
+    }
+  } else if (chunks.length > 0) {
     ensureDir(options.outDir);
     bundleFilePath = path.join(options.outDir, "context-bundle.md");
     const manifestHeader = [
@@ -490,9 +1666,12 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     ].join("\n");
     writeTextAtomic(bundleFilePath, manifestHeader + chunks.join("\n"));
     uploadFiles.unshift(bundleFilePath);
+    bundleFormat = "markdown";
   }
 
-  const bundleTextTokens = chunks.reduce((acc, c) => acc + estimateTokens(c), 0);
+  const bundleTextTokens = useZip
+    ? Math.max(1, Math.round(totalInputBytes / 3.2))
+    : chunks.reduce((acc, c) => acc + estimateTokens(c), 0);
   // Conservative estimate for directly uploaded PDF/Doc/CSV/Image files (~1500 tokens each, capped)
   const directTokens = directFiles.reduce(
     (acc, d) => acc + Math.min(8000, Math.max(800, Math.round(d.bytes / 120))),
@@ -502,9 +1681,12 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
   return {
     uploadFiles,
     bundleFilePath,
+    ...(bundleFormat ? { format: bundleFormat } : {}),
     bundledFiles,
     directFiles,
     skippedFiles,
+    ...(dedupSkippedCount > 0 ? { dedupSkippedCount } : {}),
+    ...(Object.keys(fileHashes).length > 0 ? { fileHashes } : {}),
     totalInputBytes,
     estimatedInputTokensOffloaded: bundleTextTokens + directTokens,
   };
@@ -514,6 +1696,9 @@ export function buildTokenSavePrompt(options: {
   goal: string;
   taskType: TokenSaveTaskType;
   extractFiles?: boolean;
+  outputFormat?: TokenSaveOutputFormat;
+  goalRound?: number;
+  exitCriteria?: string[];
   bundle?: TokenSaveBundleReport;
   languageHint?: string;
 }): string {
@@ -522,26 +1707,76 @@ export function buildTokenSavePrompt(options: {
   lines.push("");
   lines.push("---");
   lines.push("Output Contract (follow strictly so downstream automation can parse reliably):");
-  lines.push(
-    "1. Start your response with a `## Executive Summary` section containing 3-5 concise bullet points summarizing the conclusion, key deliverables, and any risks.",
-  );
+  if (options.outputFormat === "json") {
+    lines.push(
+      "1. Output ONE valid, strictly formatted ```json ... ``` fenced block containing the complete structured result (no comments or trailing commas).",
+    );
+  } else {
+    lines.push(
+      "1. Start your response with a `## Executive Summary` section containing 3-5 concise bullet points summarizing the conclusion, key deliverables, and any risks.",
+    );
+  }
+  if (options.bundle?.dedupSkippedCount && options.bundle.dedupSkippedCount > 0) {
+    lines.push(
+      `   - Incremental context note: ${options.bundle.dedupSkippedCount} unchanged file(s) from earlier turns in this conversation were not re-uploaded; continue referencing them from prior conversation history.`,
+    );
+  }
 
   if (options.bundle && (options.bundle.bundledFiles.length > 0 || options.bundle.directFiles.length > 0)) {
+    const hasZip = options.bundle.uploadFiles.some((f) => f.toLowerCase().endsWith(".zip"));
     lines.push(
       `2. Ground your analysis strictly in the uploaded context (${options.bundle.bundledFiles.length} bundled text/code file(s) and ${options.bundle.directFiles.length} direct attachment(s)). Cite concrete filenames and line numbers where helpful.`,
     );
+    if (hasZip) {
+      lines.push(
+        "   - A `.zip` codebase archive is attached: you may unpack and inspect/modify its real directory tree directly inside your Task workspace, and deliver either downloadable modified files/zip (preserving relative paths) or a downloadable `.md` guide alongside inline `file:<relpath>` / `patch:<relpath>` blocks.",
+      );
+    }
+  }
+
+  if (options.goalRound !== undefined) {
+    lines.push(
+      `   - Goal Convergence Round #${options.goalRound}: Clearly separate CONFIRMED root causes (with minimal \`patch:<relpath>\` / \`file:<relpath>\` fixes) from UNVERIFIED suspicions. If critical files or runtime probe outputs are missing to diagnose with high confidence, emit a \`\`\`need_files\`\`\` block (one relative file path or read-only probe request per line) instead of guessing.`,
+    );
+    if (options.exitCriteria && options.exitCriteria.length > 0) {
+      lines.push(`   - Objective Exit Gate: ${options.exitCriteria.join(" | ")}`);
+    }
   }
 
   if (options.taskType === "code" && options.extractFiles) {
     lines.push(
-      "3. For EVERY file to create or modify, emit a complete fenced code block whose info string specifies the exact workspace-relative path as `file:<relative/path>` (for example: ```ts file:src/example.ts).",
+      "3. For EVERY new or fully rewritten file, emit a complete fenced code block whose info string specifies `file:<relative/path>` (e.g., ```ts file:src/example.ts). For targeted edits inside large existing files (>250 lines), you may emit a `patch:<relative/path>` block using exact `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` hunks.",
     );
     lines.push(
-      "4. NEVER use lazy ellipsis or truncation placeholders such as `// ... existing code ...`, `# ... unchanged ...`, or `/* rest omitted */`. Every `file:` block must contain the complete, syntactically valid file content.",
+      "4. NEVER use lazy ellipsis or truncation placeholders such as `// ... existing code ...`, `# ... unchanged ...`, or `/* rest omitted */`. Every `file:` block must be complete and syntactically valid; every `patch:` SEARCH block must match verbatim.",
+    );
+    lines.push(
+      "5. Strictly match real exported types, function signatures, and import paths from the uploaded context files; do NOT invent unverified APIs or drop existing behavior. Include targeted unit-test cases or edge-case assertions for new logic.",
+    );
+  } else if (options.taskType === "visual_qa") {
+    lines.push(
+      "3. Act as a senior visual QA & game/UI art director auditing ALL uploaded screenshots. Group findings strictly by severity (`### P0 Visual Blockers`, `### P1 Polish Issues`, `### P2 Minor`), citing exact screenshot filenames.",
+    );
+    lines.push(
+      "4. Inspect lighting/shadows, clipping/z-fighting, geometry/silhouette fidelity, HUD/UI alignment, contrast/readability, and visual regressions. For each P0/P1 issue, provide concrete rendering/shader/UI code areas to check.",
     );
   } else if (options.taskType === "code") {
     lines.push(
-      "3. Provide exact target filenames, concrete code blocks or diffs, and edge cases without lazy placeholders.",
+      "3. Provide exact target filenames, concrete code blocks or diffs strictly matching the uploaded contract/types, and edge-case test guidance without lazy placeholders.",
+    );
+  } else if (options.taskType === "handoff") {
+    lines.push(
+      "3. Strictly continue from the attached `HANDOFF.md` context without redoing already-completed work. Respect prior architectural decisions and constraints.",
+    );
+    lines.push(
+      "4. End with a `## Handoff Back Summary` section listing: (a) what was completed in this turn, (b) exact files/artifacts produced or modified, and (c) concrete next actions for Antigravity to resume seamlessly.",
+    );
+  } else if (options.taskType === "review") {
+    lines.push(
+      "3. Act as an adversarial senior code reviewer inspecting the attached `git-diff.patch` and context files. Group findings strictly by severity (`### P0 Critical`, `### P1 High`, `### P2 Medium/Low`), citing exact filenames, function names, and line numbers.",
+    );
+    lines.push(
+      "4. Focus on real bugs, concurrency races, security/path-traversal gaps, resource leaks, and missing edge-case tests. For each P0/P1 finding, give a minimal concrete fix and verification hint; do NOT invent issues about unshown files or write generic filler.",
     );
   } else if (options.taskType === "summarize") {
     lines.push(
@@ -624,6 +1859,209 @@ function validateRelativeStagePath(rawPath: string): string {
     }
   }
   return parts.join("/");
+}
+
+export interface PatchHunk {
+  search: string;
+  replace: string;
+}
+
+export function parseSearchReplaceHunks(body: string): PatchHunk[] {
+  const hunks: PatchHunk[] = [];
+  const regex = /<<<<<<<\s*SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(body)) !== null) {
+    hunks.push({ search: match[1], replace: match[2] });
+  }
+  return hunks;
+}
+
+/**
+ * Parse standard unified diff hunks (@@ -l,c +l,c @@) into content-based SEARCH/REPLACE hunks.
+ * Deliberately ignores LLM-estimated line numbers so downstream applyPatchHunksToContent
+ * enforces strict globally-unique content matching.
+ */
+export function parseUnifiedDiffHunks(body: string): PatchHunk[] {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const hunks: PatchHunk[] = [];
+  let inHunk = false;
+  let searchLines: string[] = [];
+  let replaceLines: string[] = [];
+
+  const flush = (): void => {
+    if (!inHunk) return;
+    const search = searchLines.join("\n");
+    const replace = replaceLines.join("\n");
+    if (search.trim().length > 0 && search !== replace) {
+      hunks.push({ search, replace });
+    }
+    searchLines = [];
+    replaceLines = [];
+  };
+
+  for (const line of lines) {
+    if (/^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/.test(line)) {
+      flush();
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("diff --git ") || line.startsWith("--- ") || line.startsWith("+++ ")) {
+      flush();
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith("\\ No newline at end of file")) {
+      continue;
+    }
+    if (line.startsWith(" ")) {
+      const content = line.slice(1);
+      searchLines.push(content);
+      replaceLines.push(content);
+    } else if (line.startsWith("-")) {
+      searchLines.push(line.slice(1));
+    } else if (line.startsWith("+")) {
+      replaceLines.push(line.slice(1));
+    } else if (line === "") {
+      // Tolerate blank context lines where trailing space was stripped by markdown/clipboard
+      searchLines.push("");
+      replaceLines.push("");
+    }
+  }
+  flush();
+  return hunks;
+}
+
+export function extractFencedPatchBlocks(
+  markdown: string,
+): Array<{ relativePath: string; language?: string; hunks: PatchHunk[]; rawBody: string; error?: string }> {
+  const results: Array<{
+    relativePath: string;
+    language?: string;
+    hunks: PatchHunk[];
+    rawBody: string;
+    error?: string;
+  }> = [];
+  const lines = markdown.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const openMatch = lines[i].match(/^(`{3,}|~{3,})\s*([^\r\n]*)$/);
+    if (!openMatch) {
+      i += 1;
+      continue;
+    }
+    const fence = openMatch[1];
+    const info = openMatch[2].trim();
+    const patchMatch = info.match(/(?:^|\s)patch\s*[:=]\s*["']?([^\s"']+)["']?/i);
+    const langMatch = info.match(/^([a-zA-Z0-9_+-]+)/);
+    const language = langMatch && !/^patch$/i.test(langMatch[1]) ? langMatch[1] : undefined;
+
+    const bodyLines: string[] = [];
+    i += 1;
+    let closed = false;
+    while (i < lines.length) {
+      if (new RegExp(`^${fence[0]}{${fence.length},}\\s*$`).test(lines[i])) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      bodyLines.push(lines[i]);
+      i += 1;
+    }
+
+    if (patchMatch && patchMatch[1]) {
+      const rawRel = patchMatch[1];
+      const rawBody = bodyLines.join("\n");
+      if (!closed) {
+        results.push({
+          relativePath: rawRel,
+          language,
+          hunks: [],
+          rawBody,
+          error: `补丁代码块未闭合，可能发生截断: ${rawRel}`,
+        });
+        continue;
+      }
+      let hunks = parseSearchReplaceHunks(rawBody);
+      if (hunks.length === 0) {
+        hunks = parseUnifiedDiffHunks(rawBody);
+      }
+      if (hunks.length === 0) {
+        results.push({
+          relativePath: rawRel,
+          language,
+          hunks: [],
+          rawBody,
+          error: `补丁块缺少合法的 <<<<<<< SEARCH / ======= / >>>>>>> REPLACE 或 Unified Diff (@@) 结构: ${rawRel}`,
+        });
+        continue;
+      }
+      results.push({ relativePath: rawRel, language, hunks, rawBody });
+    }
+  }
+  return results;
+}
+
+export function applyPatchHunksToContent(
+  originalContent: string,
+  hunks: PatchHunk[],
+  relPath: string,
+): string {
+  const eol = originalContent.includes("\r\n") ? "\r\n" : "\n";
+  let current = originalContent.replace(/\r\n/g, "\n");
+  for (let idx = 0; idx < hunks.length; idx += 1) {
+    const search = hunks[idx].search.replace(/\r\n/g, "\n");
+    const replace = hunks[idx].replace.replace(/\r\n/g, "\n");
+    if (!search) {
+      throw new BridgeError("INVALID_INPUT", `补丁 ${relPath} 第 ${idx + 1} 块 SEARCH 为空`);
+    }
+    const firstIdx = current.indexOf(search);
+    if (firstIdx !== -1) {
+      const secondIdx = current.indexOf(search, firstIdx + 1);
+      if (secondIdx !== -1) {
+        throw new BridgeError(
+          "INVALID_INPUT",
+          `补丁 ${relPath} 第 ${idx + 1} 块在目标文件中匹配到多处（存在歧义），已拒绝静默替换`,
+        );
+      }
+      current = current.slice(0, firstIdx) + replace + current.slice(firstIdx + search.length);
+      continue;
+    }
+
+    // Level 2 fallback: trailing-whitespace-tolerant line sequence matching (must still be globally unique)
+    const curLines = current.split("\n");
+    const searchLines = search.split("\n");
+    const normSearch = searchLines.map((l) => l.trimEnd());
+    const matchedStarts: number[] = [];
+    for (let s = 0; s <= curLines.length - normSearch.length; s += 1) {
+      let ok = true;
+      for (let k = 0; k < normSearch.length; k += 1) {
+        if (curLines[s + k].trimEnd() !== normSearch[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) matchedStarts.push(s);
+    }
+
+    if (matchedStarts.length === 0) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `补丁 ${relPath} 第 ${idx + 1} 块未在目标文件中找到精确匹配（SEARCH 首行: "${search.split("\n")[0].slice(0, 60)}"）`,
+      );
+    }
+    if (matchedStarts.length > 1) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `补丁 ${relPath} 第 ${idx + 1} 块在容错匹配下命中 ${matchedStarts.length} 处（存在歧义），已拒绝静默替换`,
+      );
+    }
+    const startLine = matchedStarts[0];
+    const replaceLines = replace.split("\n");
+    curLines.splice(startLine, normSearch.length, ...replaceLines);
+    current = curLines.join("\n");
+  }
+  return eol === "\r\n" ? current.replace(/\n/g, "\r\n") : current;
 }
 
 export function extractFencedFileBlocks(
@@ -738,6 +2176,70 @@ function runSyntaxCheckOnFile(filePath: string): TokenSaveAuditIssue | null {
     }
   }
 
+  if (ext === ".ts" || ext === ".tsx") {
+    try {
+      const req = createRequire(import.meta.url);
+      const ts = req("typescript") as typeof import("typescript");
+      const src = readTextUtf8Sig(filePath);
+      const res = ts.transpileModule(src, {
+        fileName: path.basename(filePath),
+        reportDiagnostics: true,
+        compilerOptions: {
+          jsx: ext === ".tsx" ? ts.JsxEmit.Preserve : ts.JsxEmit.None,
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+        },
+      });
+      const syntaxErr = (res.diagnostics ?? []).find((d) => d.category === ts.DiagnosticCategory.Error);
+      if (syntaxErr) {
+        const msg = ts.flattenDiagnosticMessageText(syntaxErr.messageText, " ").slice(0, 300);
+        return {
+          severity: "error",
+          code: "SYNTAX_ERROR",
+          file: path.basename(filePath),
+          message: `TypeScript 语法校验失败: ${msg}`,
+        };
+      }
+    } catch {
+      // typescript not installed in runtime-only env; skip gracefully
+    }
+    return null;
+  }
+
+  if (ext === ".ps1" && process.platform === "win32") {
+    const escapedPath = filePath.replace(/'/g, "''");
+    const psScript = `$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('${escapedPath}',[ref]$null,[ref]$e);if($e -and $e.Count -gt 0){$e[0].Message;exit 1}`;
+    const proc = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (!proc.error && proc.status !== 0) {
+      const detail = decodeBufferSafe(proc.stdout || proc.stderr).trim().slice(0, 300);
+      return {
+        severity: "error",
+        code: "SYNTAX_ERROR",
+        file: path.basename(filePath),
+        message: `PowerShell 语法校验失败: ${detail || `exit ${proc.status}`}`,
+      };
+    }
+    return null;
+  }
+
+  if (ext === ".yaml" || ext === ".yml") {
+    const lines = readTextUtf8Sig(filePath).split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (/^\t+/.test(lines[i])) {
+        return {
+          severity: "error",
+          code: "SYNTAX_ERROR",
+          file: path.basename(filePath),
+          message: `YAML 语法校验失败: 第 ${i + 1} 行使用了 Tab 缩进`,
+        };
+      }
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -809,6 +2311,66 @@ export function auditStagedFiles(
   };
 }
 
+export function extractMarkdownSection(
+  markdown: string,
+  headingQuery: string,
+  maxChars = 6000,
+): { found: boolean; matchedHeading?: string; level?: number; content: string; truncated: boolean } {
+  const query = headingQuery.trim().toLowerCase();
+  if (!query) {
+    return { found: false, content: "", truncated: false };
+  }
+  const lines = markdown.split(/\r?\n/);
+  let startIdx = -1;
+  let startLevel = 0;
+  let matchedHeading = "";
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^(#{1,6})\s+(.+?)\s*$/);
+    if (!m) continue;
+    if (m[2].toLowerCase().includes(query)) {
+      startIdx = i;
+      startLevel = m[1].length;
+      matchedHeading = m[2].trim();
+      break;
+    }
+  }
+  if (startIdx < 0) {
+    return { found: false, content: "", truncated: false };
+  }
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const m = lines[i].match(/^(#{1,6})\s+(.+?)\s*$/);
+    if (m && m[1].length <= startLevel) {
+      endIdx = i;
+      break;
+    }
+  }
+  const raw = lines.slice(startIdx, endIdx).join("\n").trim();
+  const limit = Math.max(200, Math.min(20_000, maxChars));
+  if (raw.length > limit) {
+    return {
+      found: true,
+      matchedHeading,
+      level: startLevel,
+      content: `${raw.slice(0, limit)}\n\n... [section truncated at ${limit} chars] ...`,
+      truncated: true,
+    };
+  }
+  return { found: true, matchedHeading, level: startLevel, content: raw, truncated: false };
+}
+
+export function extractJsonFromMarkdown(markdown: string): { valid: boolean; parsed?: unknown; rawJson?: string } {
+  const fenceMatch = markdown.match(/```json\s*([\s\S]*?)\s*```/i);
+  const candidate = (fenceMatch ? fenceMatch[1] : markdown).trim();
+  if (!candidate) return { valid: false };
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    return { valid: true, parsed, rawJson: JSON.stringify(parsed, null, 2) + "\n" };
+  } catch {
+    return { valid: false };
+  }
+}
+
 export function materializeAndAuditOutput(options: {
   paths: BridgePaths;
   taskId: string;
@@ -816,10 +2378,14 @@ export function materializeAndAuditOutput(options: {
   taskType: TokenSaveTaskType;
   requestedMode: TokenSaveModePreference;
   actualMode: InteractionMode;
+  routeReason?: string;
   modeFallback?: { requested: InteractionMode; actual: InteractionMode; reason: string };
   askResult: AskResult;
   bundle?: TokenSaveBundleReport;
+  gitDiffMeta?: TokenSaveGitDiffMeta;
+  handoffMeta?: TokenSaveHandoffMeta;
   outputPath?: string;
+  outputFormat?: TokenSaveOutputFormat;
   extractFiles?: boolean;
   maxSummaryChars?: number;
 }): TokenSaveDigest {
@@ -835,7 +2401,37 @@ export function materializeAndAuditOutput(options: {
   ) {
     fullParts.push("\n\n---\n\n## Canvas / Artifact Content\n\n" + options.askResult.canvasText.trim());
   }
-  const fullMarkdown = fullParts.join("") + "\n";
+  let fullMarkdown = fullParts.join("") + "\n";
+
+  // Digest Task-generated downloadable files (.md/.txt guides, .zip codebases, standalone source files)
+  const downloadedDocs: Array<{ name: string; localPath: string; bytes: number }> = [];
+  const fileMediaAssets = (options.askResult.media ?? []).filter(
+    (m) => m.kind === "file" && m.localPath && fs.existsSync(m.localPath),
+  );
+  for (const asset of fileMediaAssets) {
+    const origName = asset.originalName || path.basename(asset.localPath);
+    const ext = path.extname(origName).toLowerCase();
+    if (ext === ".md" || ext === ".txt" || ext === ".pdf" || ext === ".docx") {
+      downloadedDocs.push({ name: origName, localPath: asset.localPath, bytes: asset.sizeBytes });
+    }
+  }
+  // If Task put the full guide into a downloadable .md file and left only a brief chat note (<600 chars),
+  // promote the downloaded .md document as the primary saved report so summary/headings stay rich.
+  const largestMdDoc = downloadedDocs
+    .filter((d) => d.name.toLowerCase().endsWith(".md"))
+    .sort((a, b) => b.bytes - a.bytes)[0];
+  if (largestMdDoc && fullMarkdown.trim().length < 600) {
+    try {
+      const mdBody = readTextUtf8Sig(largestMdDoc.localPath).trim();
+      if (mdBody.length > fullMarkdown.trim().length) {
+        fullMarkdown = fullMarkdown.trim()
+          ? `${fullMarkdown.trim()}\n\n---\n\n<!-- Promoted from Task artifact: ${largestMdDoc.name} -->\n\n${mdBody}\n`
+          : `${mdBody}\n`;
+      }
+    } catch {
+      // keep original fullMarkdown
+    }
+  }
 
   const savedReportPath = options.outputPath?.trim()
     ? path.resolve(options.outputPath.trim())
@@ -883,17 +2479,11 @@ export function materializeAndAuditOutput(options: {
 
   if (options.extractFiles) {
     const blocks = extractFencedFileBlocks(fullMarkdown);
+    const patchBlocks = extractFencedPatchBlocks(fullMarkdown);
     stagedDir = path.join(outDir, "staged");
     ensureDir(stagedDir);
 
-    if (blocks.length === 0) {
-      reportIssues.push({
-        severity: "warn",
-        code: "NO_FILE_BLOCKS_FOUND",
-        message: "已开启 extract_files=true，但回复中未找到 `file:<path>` 标注的代码块。",
-      });
-    }
-
+    const stagedRelSet = new Set<string>();
     for (const block of blocks) {
       if (block.error) {
         reportIssues.push({
@@ -908,12 +2498,15 @@ export function materializeAndAuditOutput(options: {
         const safeRel = validateRelativeStagePath(block.relativePath);
         const stagedPath = assertInsideBaseDir(stagedDir, path.join(stagedDir, safeRel));
         writeTextAtomic(stagedPath, block.content);
+        stagedRelSet.add(safeRel);
         stagedFiles.push({
           relativePath: safeRel,
           stagedPath,
           bytes: Buffer.byteLength(block.content, "utf8"),
           lines: block.content.split(/\r?\n/).length,
           ...(block.language ? { language: block.language } : {}),
+          kind: "file",
+          source: "markdown",
         });
       } catch (err) {
         reportIssues.push({
@@ -923,6 +2516,97 @@ export function materializeAndAuditOutput(options: {
           message: err instanceof Error ? err.message : String(err),
         });
       }
+    }
+
+    if (patchBlocks.length > 0) {
+      const patchDir = path.join(stagedDir, ".patches");
+      ensureDir(patchDir);
+      for (const pb of patchBlocks) {
+        if (pb.error) {
+          reportIssues.push({
+            severity: "error",
+            code: "INVALID_PATCH_BLOCK",
+            file: pb.relativePath,
+            message: pb.error,
+          });
+          continue;
+        }
+        try {
+          const safeRel = validateRelativeStagePath(pb.relativePath);
+          const stagedPatchPath = assertInsideBaseDir(patchDir, path.join(patchDir, `${safeRel}.patch.json`));
+          const payload = JSON.stringify({ relativePath: safeRel, hunks: pb.hunks }, null, 2);
+          writeTextAtomic(stagedPatchPath, payload);
+          stagedRelSet.add(safeRel);
+          stagedFiles.push({
+            relativePath: safeRel,
+            stagedPath: stagedPatchPath,
+            bytes: Buffer.byteLength(pb.rawBody, "utf8"),
+            lines: pb.rawBody.split(/\r?\n/).length,
+            ...(pb.language ? { language: pb.language } : {}),
+            kind: "patch",
+            source: "markdown",
+          });
+        } catch (err) {
+          reportIssues.push({
+            severity: "error",
+            code: "UNSAFE_STAGE_PATH",
+            file: pb.relativePath,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    // Dual-track staging: also ingest Task-generated downloadable .zip codebases and standalone source files
+    for (const asset of fileMediaAssets) {
+      const origName = asset.originalName || path.basename(asset.localPath);
+      if (TRANSIENT_GEMINI_CODE_SNIPPET_RE.test(origName)) {
+        continue; // Skip transient Gemini Web code-block download snapshots (already extracted via fenced blocks)
+      }
+      const ext = path.extname(origName).toLowerCase();
+      if (ext === ".zip") {
+        const extracted = extractSafeZipToStage(asset.localPath, stagedDir);
+        reportIssues.push(...extracted.issues);
+        for (const sf of extracted.staged) {
+          if (!stagedRelSet.has(sf.relativePath)) {
+            stagedRelSet.add(sf.relativePath);
+            stagedFiles.push(sf);
+          }
+        }
+      } else if (TEXT_CODE_EXTS.has(ext) && ext !== ".md" && ext !== ".txt" && ext !== ".patch" && ext !== ".diff") {
+        try {
+          const safeRel = validateRelativeStagePath(origName);
+          if (!stagedRelSet.has(safeRel) && !isSensitiveFile(safeRel, true)) {
+            const text = readTextUtf8Sig(asset.localPath);
+            const stagedPath = assertInsideBaseDir(stagedDir, path.join(stagedDir, safeRel));
+            writeTextAtomic(stagedPath, text);
+            stagedRelSet.add(safeRel);
+            stagedFiles.push({
+              relativePath: safeRel,
+              stagedPath,
+              bytes: Buffer.byteLength(text, "utf8"),
+              lines: text.split(/\r?\n/).length,
+              kind: "file",
+              source: "download_file",
+            });
+          }
+        } catch (err) {
+          reportIssues.push({
+            severity: "error",
+            code: "UNSAFE_STAGE_PATH",
+            file: origName,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    if (stagedFiles.length === 0 && blocks.length === 0 && patchBlocks.length === 0) {
+      reportIssues.push({
+        severity: "warn",
+        code: "NO_FILE_BLOCKS_FOUND",
+        message: "已开启 extract_files=true，但回复正文与下载附件中均未找到可落盘的代码文件或补丁。",
+      });
     }
 
     // Persist staged manifest so gemini_web_tokensave_apply can verify deterministically
@@ -939,6 +2623,25 @@ export function materializeAndAuditOutput(options: {
   const offloadedOutputTokensEst = estimateTokens(fullMarkdown);
   const reportLines = fullMarkdown.split(/\r?\n/).length;
 
+  let jsonReportPath: string | undefined;
+  let jsonTopLevelKeys: string[] | undefined;
+  let jsonValid: boolean | undefined;
+  if (options.outputFormat === "json") {
+    const extracted = extractJsonFromMarkdown(fullMarkdown);
+    jsonValid = extracted.valid;
+    if (extracted.valid && extracted.rawJson) {
+      const targetJsonPath =
+        options.outputPath && options.outputPath.toLowerCase().endsWith(".json")
+          ? path.resolve(options.outputPath)
+          : path.join(outDir, "report.json");
+      writeTextAtomic(targetJsonPath, extracted.rawJson);
+      jsonReportPath = targetJsonPath;
+      if (extracted.parsed && typeof extracted.parsed === "object" && !Array.isArray(extracted.parsed)) {
+        jsonTopLevelKeys = Object.keys(extracted.parsed as Record<string, unknown>).slice(0, 30);
+      }
+    }
+  }
+
   const provisionalDigest: TokenSaveDigest = {
     taskId: options.taskId,
     taskType: options.taskType,
@@ -947,8 +2650,10 @@ export function materializeAndAuditOutput(options: {
     conversationUrl: options.askResult.conversationUrl,
     requestedMode: options.requestedMode,
     actualMode: options.actualMode,
+    ...(options.routeReason ? { routeReason: options.routeReason } : {}),
     ...(options.modeFallback ? { modeFallback: options.modeFallback } : {}),
     ...(options.askResult.modelActive ? { modelActive: options.askResult.modelActive } : {}),
+    ...(options.askResult.thinkingLevelActive ? { thinkingLevelActive: options.askResult.thinkingLevelActive } : {}),
     savedReportPath,
     summary,
     headings,
@@ -962,11 +2667,19 @@ export function materializeAndAuditOutput(options: {
             skippedCount: options.bundle.skippedFiles.length,
             skippedFiles: options.bundle.skippedFiles.slice(0, 20),
             ...(options.bundle.bundleFilePath ? { bundleFilePath: options.bundle.bundleFilePath } : {}),
+            ...(options.bundle.format ? { format: options.bundle.format } : {}),
+            ...(options.bundle.dedupSkippedCount ? { dedupSkippedCount: options.bundle.dedupSkippedCount } : {}),
           },
         }
       : {}),
+    ...(jsonReportPath ? { jsonReportPath } : {}),
+    ...(jsonTopLevelKeys ? { jsonTopLevelKeys } : {}),
+    ...(jsonValid !== undefined ? { jsonValid } : {}),
     ...(stagedDir ? { stagedDir } : {}),
     stagedFiles,
+    ...(downloadedDocs.length > 0 ? { downloadedDocs } : {}),
+    ...(options.gitDiffMeta ? { gitDiffMeta: options.gitDiffMeta } : {}),
+    ...(options.handoffMeta ? { handoffMeta: options.handoffMeta } : {}),
     media: options.askResult.media,
     audit,
     tokenLedger: {
@@ -1099,12 +2812,63 @@ function restoreFromBackup(backupDir: string): number {
   return restored;
 }
 
+const DANGEROUS_VERIFY_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  { re: /\bgit\s+push\b/i, reason: "禁止在自动验证/闭环中执行 git push" },
+  { re: /\bgit\s+reset\s+--hard\b/i, reason: "禁止执行破坏性 git reset --hard" },
+  { re: /\bgit\s+clean\s+-[a-z]*f/i, reason: "禁止执行破坏性 git clean -f" },
+  { re: /\bgit\s+checkout\s+--\s+\./i, reason: "禁止执行全量丢弃 git checkout -- ." },
+  { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\$HOME|[A-Za-z]:[\\/])/i, reason: "禁止执行高危递归删除 rm -rf" },
+  { re: /\bRemove-Item\b[^\n]*-Recurse\b[^\n]*-Force\b/i, reason: "禁止执行高危 Remove-Item -Recurse -Force" },
+  { re: /\b(?:del|erase)\s+\/[sq]/i, reason: "禁止执行静默批量删除 del /s /q" },
+  { re: /\bformat\s+[A-Za-z]:/i, reason: "禁止执行磁盘格式化命令" },
+  { re: /\breg\s+(?:add|delete)\b/i, reason: "禁止修改 Windows 注册表" },
+  { re: /\b(?:shutdown|restart-computer|stop-computer)\b/i, reason: "禁止执行关机或重启命令" },
+  { re: /\b(?:Invoke-Expression|iex)\b/i, reason: "禁止使用 Invoke-Expression / iex 动态执行" },
+  { re: /\b(?:curl|wget|irm|Invoke-RestMethod)\b[^\n]*\|\s*(?:sh|bash|powershell|pwsh|iex)\b/i, reason: "禁止远程管道脚本执行" },
+];
+
+export function assertSafeVerifyCommand(command: string): void {
+  const trimmed = command.trim();
+  if (!trimmed) return;
+  for (const rule of DANGEROUS_VERIFY_PATTERNS) {
+    if (rule.re.test(trimmed)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `安全铁闸已拦截高危验证命令（${rule.reason}）: ${trimmed.slice(0, 120)}`,
+      );
+    }
+  }
+}
+
+function countTestCasesAndAssertions(content: string): number {
+  const matches = content.match(/\b(?:test|it)\s*\(|\bdef\s+test_|\bassert(?:\.[a-zA-Z_]+|\s*\()|\bexpect\s*\(/g);
+  return matches ? matches.length : 0;
+}
+
+function isTestFilePath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, "/").toLowerCase();
+  return /(?:^|\/)(?:tests?|__tests__|specs?)\/|\.(?:test|spec)\.[a-z0-9]+$/i.test(norm);
+}
+
+function isInsideAllowedPaths(relPath: string, allowedPaths: string[]): boolean {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+  for (const raw of allowedPaths) {
+    const clean = raw.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+    if (!clean) continue;
+    if (norm === clean || norm.startsWith(`${clean}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function runVerifyCommand(workspaceRoot: string, command: string): {
   command: string;
   exitCode: number;
   passed: boolean;
   outputTail: string;
 } {
+  assertSafeVerifyCommand(command);
   const proc =
     process.platform === "win32"
       ? spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
@@ -1137,6 +2901,7 @@ export interface ApplyStagedOptions {
   taskId: string;
   workspaceRoot: string;
   files?: string[];
+  allowedPaths?: string[];
   dryRun?: boolean;
   force?: boolean;
   verifyCmd?: string;
@@ -1193,24 +2958,88 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
     }
   }
 
-  const audit = auditStagedFiles(selected);
   const entries: TokenSaveDiffEntry[] = [];
   const patchChunks: string[] = [];
+  const resolvedContents = new Map<string, string>();
+  const auditTargets: TokenSaveStagedFile[] = [];
+  const patchedAuditDir = path.join(outDir, "staged-patched");
+
+  const cleanAllowedPaths = (options.allowedPaths ?? [])
+    .map((p) => p.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean);
+
+  for (const sf of selected) {
+    const safeRel = validateRelativeStagePath(sf.relativePath);
+    if (safeRel === ".git" || safeRel.startsWith(".git/") || isSensitiveFile(safeRel, true)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `安全铁闸已拒绝修改敏感或版本控制内部路径: ${safeRel}`,
+      );
+    }
+    if (cleanAllowedPaths.length > 0 && !isInsideAllowedPaths(safeRel, cleanAllowedPaths)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `安全铁闸已拦截越界写入 '${safeRel}'（仅允许在白名单路径内修改: ${cleanAllowedPaths.join(", ")}）`,
+      );
+    }
+    const targetPath = assertInsideBaseDir(workspaceRoot, path.join(workspaceRoot, safeRel));
+    const oldContent = fs.existsSync(targetPath) ? readTextUtf8Sig(targetPath) : null;
+    let newContent: string;
+    if (sf.kind === "patch") {
+      if (oldContent === null) {
+        throw new BridgeError("INVALID_INPUT", `局部补丁目标文件不存在: ${safeRel}`);
+      }
+      const patchObj = JSON.parse(readTextUtf8Sig(sf.stagedPath)) as { hunks: PatchHunk[] };
+      newContent = applyPatchHunksToContent(oldContent, patchObj.hunks, safeRel);
+      const patchedStagePath = assertInsideBaseDir(patchedAuditDir, path.join(patchedAuditDir, safeRel));
+      writeTextAtomic(patchedStagePath, newContent);
+      auditTargets.push({
+        ...sf,
+        stagedPath: patchedStagePath,
+      });
+    } else {
+      newContent = readTextUtf8Sig(sf.stagedPath);
+      auditTargets.push(sf);
+    }
+    resolvedContents.set(safeRel, newContent);
+  }
+
+  const audit = auditStagedFiles(auditTargets);
 
   for (const sf of selected) {
     const safeRel = validateRelativeStagePath(sf.relativePath);
     const targetPath = assertInsideBaseDir(workspaceRoot, path.join(workspaceRoot, safeRel));
-    const newContent = readTextUtf8Sig(sf.stagedPath);
     const oldContent = fs.existsSync(targetPath) ? readTextUtf8Sig(targetPath) : null;
+    const newContent = resolvedContents.get(safeRel) ?? "";
     const delta = computeSimpleLineDelta(oldContent, newContent, safeRel);
     const fileWarnings = audit.issues
       .filter((i) => i.file === safeRel)
       .map((i) => `[${i.severity}:${i.code}] ${i.message}`);
 
-    if (delta.action === "modify" && oldContent && delta.removedLines > 30 && delta.addedLines < delta.removedLines * 0.4) {
-      fileWarnings.push(
-        `[warn:LARGE_DELETION] 检测到大幅删减（-${delta.removedLines} / +${delta.addedLines}），请确认非截断覆写`,
-      );
+    if (delta.action === "modify" && oldContent) {
+      const oldLineCount = oldContent.split(/\r?\n/).length;
+      const newLineCount = newContent.split(/\r?\n/).length;
+      if (oldLineCount >= 40 && newLineCount < oldLineCount * 0.5) {
+        const msg = `检测到异常大幅删减（原 ${oldLineCount} 行 → 现 ${newLineCount} 行，删减超过 50%），疑似截断覆写已阻断`;
+        audit.issues.push({ severity: "error", code: "SUSPICIOUS_DELETION", file: safeRel, message: msg });
+        audit.passed = false;
+        fileWarnings.push(`[error:SUSPICIOUS_DELETION] ${msg}`);
+      } else if (delta.removedLines > 30 && delta.addedLines < delta.removedLines * 0.4) {
+        fileWarnings.push(
+          `[warn:LARGE_DELETION] 检测到大幅删减（-${delta.removedLines} / +${delta.addedLines}），请确认非截断覆写`,
+        );
+      }
+
+      if (isTestFilePath(safeRel)) {
+        const oldTests = countTestCasesAndAssertions(oldContent);
+        const newTests = countTestCasesAndAssertions(newContent);
+        if (oldTests > 0 && newTests < oldTests) {
+          const msg = `检测到测试文件断言/用例数净减少（${oldTests} → ${newTests}），疑似删测试规避失败已阻断`;
+          audit.issues.push({ severity: "error", code: "TEST_TAMPERING", file: safeRel, message: msg });
+          audit.passed = false;
+          fileWarnings.push(`[error:TEST_TAMPERING] ${msg}`);
+        }
+      }
     }
 
     entries.push({
@@ -1250,7 +3079,7 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
     );
   }
 
-  // Backup originals before atomic apply
+  // Phase 1: Backup all originals and persist backup-manifest.json BEFORE mutating workspace
   ensureDir(backupDir);
   const backupManifest: BackupManifest = {
     taskId: safeTaskId,
@@ -1259,7 +3088,7 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
     entries: [],
   };
 
-  let appliedCount = 0;
+  const toApply: Array<{ sf: (typeof selected)[number]; entry: (typeof entries)[number] }> = [];
   for (let i = 0; i < selected.length; i++) {
     const sf = selected[i];
     const entry = entries[i];
@@ -1277,13 +3106,27 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
       existedBefore,
       ...(backupFilePath ? { backupPath: backupFilePath } : {}),
     });
-
-    const newContent = readTextUtf8Sig(sf.stagedPath);
-    writeTextAtomic(entry.targetPath, newContent);
-    appliedCount += 1;
+    toApply.push({ sf, entry });
   }
 
   writeJsonAtomic(path.join(backupDir, "backup-manifest.json"), backupManifest);
+
+  // Phase 2: Atomic write staged files (auto-rollback on any mid-flight write error)
+  let appliedCount = 0;
+  try {
+    for (const { sf, entry } of toApply) {
+      const newContent = resolvedContents.get(entry.relativePath) ?? readTextUtf8Sig(sf.stagedPath);
+      writeTextAtomic(entry.targetPath, newContent);
+      appliedCount += 1;
+    }
+  } catch (err) {
+    try {
+      restoreFromBackup(backupDir);
+    } catch {
+      // preserve original error
+    }
+    throw err;
+  }
 
   let verifyResult: TokenSaveApplyResult["verify"];
   let rolledBack = false;
@@ -1309,6 +3152,76 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
   };
 }
 
+const TRANSIENT_GEMINI_CODE_SNIPPET_RE = /^gemini-code-\d+\.[a-z0-9]+$/i;
+
+/**
+ * Strip empty shell fields from TokenSaveDigest for compact control-plane output without mutating stored data.
+ */
+export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    taskId: digest.taskId,
+    taskType: digest.taskType,
+    accountId: digest.accountId,
+    conversationId: digest.conversationId,
+    conversationUrl: digest.conversationUrl,
+    requestedMode: digest.requestedMode,
+    actualMode: digest.actualMode,
+    ...(digest.routeReason ? { routeReason: digest.routeReason } : {}),
+    ...(digest.modeFallback ? { modeFallback: digest.modeFallback } : {}),
+    ...(digest.modelActive ? { modelActive: digest.modelActive } : {}),
+    ...(digest.thinkingLevelActive ? { thinkingLevelActive: digest.thinkingLevelActive } : {}),
+    savedReportPath: digest.savedReportPath,
+    summary: digest.summary,
+    ...(digest.headings.length > 0 ? { headings: digest.headings } : {}),
+    reportChars: digest.reportChars,
+    reportLines: digest.reportLines,
+  };
+
+  if (digest.bundle) {
+    out.bundle = {
+      bundledCount: digest.bundle.bundledCount,
+      directCount: digest.bundle.directCount,
+      skippedCount: digest.bundle.skippedCount,
+      ...(digest.bundle.skippedFiles.length > 0 ? { skippedFiles: digest.bundle.skippedFiles } : {}),
+      ...(digest.bundle.bundleFilePath ? { bundleFilePath: digest.bundle.bundleFilePath } : {}),
+      ...(digest.bundle.format ? { format: digest.bundle.format } : {}),
+      ...(digest.bundle.dedupSkippedCount ? { dedupSkippedCount: digest.bundle.dedupSkippedCount } : {}),
+    };
+  }
+  if (digest.jsonReportPath) out.jsonReportPath = digest.jsonReportPath;
+  if (digest.jsonTopLevelKeys) out.jsonTopLevelKeys = digest.jsonTopLevelKeys;
+  if (digest.jsonValid !== undefined) out.jsonValid = digest.jsonValid;
+
+  if (digest.stagedDir) out.stagedDir = digest.stagedDir;
+  if (digest.stagedFiles.length > 0) out.stagedFiles = digest.stagedFiles;
+  if (digest.downloadedDocs && digest.downloadedDocs.length > 0) {
+    out.downloadedDocs = digest.downloadedDocs;
+  }
+  if (digest.gitDiffMeta) out.gitDiffMeta = digest.gitDiffMeta;
+  if (digest.handoffMeta) out.handoffMeta = digest.handoffMeta;
+  // Filter transient Gemini Web code-block download snapshots (already present in savedReportPath)
+  const visibleMedia = digest.media.filter(
+    (m) => !(m.kind === "file" && m.originalName && TRANSIENT_GEMINI_CODE_SNIPPET_RE.test(m.originalName)),
+  );
+  if (visibleMedia.length > 0) out.media = visibleMedia;
+  if (!digest.audit.passed || digest.audit.issues.length > 0 || digest.audit.checkedFiles > 0) {
+    out.audit = digest.audit;
+  }
+
+  const cacheMissRisk = digest.durationMs >= 120_000;
+  out.tokenLedger = {
+    ...digest.tokenLedger,
+    ...(cacheMissRisk ? { cacheMissRisk: true } : {}),
+  };
+
+  if (digest.quotaWarning) out.quotaWarning = digest.quotaWarning;
+  if (digest.failoverHistory && digest.failoverHistory.length > 0) {
+    out.failoverHistory = digest.failoverHistory;
+  }
+  out.durationMs = digest.durationMs;
+  return out;
+}
+
 /**
  * Strip heavy raw response text for compact polling of tokensave/long tasks so AGY context stays minimal.
  */
@@ -1322,7 +3235,7 @@ export function formatCompactTaskRecord(task: TaskRecord): Record<string, unknow
     ...(task.model ? { model: task.model } : {}),
     ...(task.conversationId ? { conversationId: task.conversationId } : {}),
     ...(task.conversationUrl ? { conversationUrl: task.conversationUrl } : {}),
-    ...(task.tokenSave ? { tokenSave: task.tokenSave } : {}),
+    ...(task.tokenSave ? { tokenSave: compactTokenSaveDigestForOutput(task.tokenSave) } : {}),
     ...(task.result && !task.tokenSave
       ? {
           resultSummary: {

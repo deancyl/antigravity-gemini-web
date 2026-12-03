@@ -28,6 +28,7 @@ if ($ResolvedSource -ne $ResolvedTarget) {
     $itemsToCopy = @(
         "plugin.json",
         "mcp_config.json",
+        "cli.mjs",
         "package.json",
         "package-lock.json",
         "tsconfig.json",

@@ -30,10 +30,20 @@ import {
   InteractionMode,
   MediaAsset,
   SelectorsConfig,
+  ThinkingLevel,
 } from "./types.js";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function hasRealConversationIdInUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return /\/app\/([a-zA-Z0-9_-]+)/.test(u.pathname) || /\/gem\/[^/]+\/([a-zA-Z0-9_-]+)/.test(u.pathname);
+  } catch {
+    return false;
+  }
 }
 
 export function extractConversationIdFromUrl(url: string): string {
@@ -279,13 +289,17 @@ export class GeminiEngine {
     session: ManagedChromeSession,
     selectors: SelectorsConfig,
     targetUrl: string,
+    forceFresh = false,
   ): Promise<void> {
     const page = session.page;
     const currentUrl = page.url();
+    const targetIsNewChat = !targetUrl.includes("/app/") && !targetUrl.includes("/gem/");
     const shouldNavigate =
+      forceFresh ||
       !currentUrl ||
       currentUrl === "about:blank" ||
       !currentUrl.startsWith(targetUrl.split("?")[0]) ||
+      (targetIsNewChat && hasRealConversationIdInUrl(currentUrl)) ||
       targetUrl.includes("/app/") ||
       targetUrl.includes("/gem/");
 
@@ -541,6 +555,82 @@ export class GeminiEngine {
     return chosen.name;
   }
 
+  private async selectThinkingLevelOnPage(
+    page: Page,
+    selectors: SelectorsConfig,
+    level: ThinkingLevel,
+    taskId: string,
+  ): Promise<ThinkingLevel | undefined> {
+    const picker = await findFirstVisible(page, selectors.modelPickerButton, 2500);
+    if (!picker) return undefined;
+
+    await picker.locator.click().catch(() => undefined);
+    await sleep(450);
+
+    const triggerSelectors = selectors.thinkingLevelTrigger ?? [
+      "gem-menu-item[role='menuitem']:has-text('Thinking level')",
+      "gem-menu-item:has-text('Thinking level')",
+      "gem-menu-item:has-text('思考等级')",
+    ];
+    const matchPatterns: Record<ThinkingLevel, RegExp> = {
+      low: /\b(low|fast and efficient)\b|低/i,
+      medium: /\b(medium|balanced depth)\b|中/i,
+      high: /\b(high|extra thorough)\b|高/i,
+    };
+    const pattern = matchPatterns[level];
+    const itemSelectors = selectors.thinkingLevelItems ?? [
+      "gem-menu-item[role='menuitemradio']",
+      "[role='menuitemradio']",
+    ];
+
+    const tryPick = async (): Promise<boolean> => {
+      for (const sel of itemSelectors) {
+        const locs = page.locator(sel);
+        const count = await locs.count().catch(() => 0);
+        for (let i = 0; i < count; i += 1) {
+          const item = locs.nth(i);
+          const text = ((await item.innerText().catch(() => "")) || (await item.textContent().catch(() => "")) || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!pattern.test(text)) continue;
+          const alreadyChecked = (await item.getAttribute("aria-checked").catch(() => null)) === "true";
+          if (!alreadyChecked) {
+            await item.click({ force: true }).catch(() => undefined);
+            await sleep(350);
+          }
+          await page.keyboard.press("Escape").catch(() => undefined);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // First try direct radio items (already rendered inside overlay pane on 4 Neon)
+    if (await tryPick()) {
+      appendLog(this.paths, "INFO", `Task ${taskId}: selected thinking level '${level}'`);
+      return level;
+    }
+
+    const trigger = await findFirstVisible(page, triggerSelectors, 1200);
+    if (trigger) {
+      await trigger.locator.hover().catch(() => undefined);
+      await sleep(250);
+      if (await tryPick()) {
+        appendLog(this.paths, "INFO", `Task ${taskId}: selected thinking level '${level}'`);
+        return level;
+      }
+      await trigger.locator.click().catch(() => undefined);
+      await sleep(300);
+      if (await tryPick()) {
+        appendLog(this.paths, "INFO", `Task ${taskId}: selected thinking level '${level}'`);
+        return level;
+      }
+    }
+
+    await page.keyboard.press("Escape").catch(() => undefined);
+    return undefined;
+  }
+
   private async dismissOnboardingModal(page: Page): Promise<boolean> {
     const modalSelectors = [
       ".cdk-overlay-pane button:has-text('Try it')",
@@ -575,7 +665,35 @@ export class GeminiEngine {
     taskId: string,
     options: { isContinuedConversation?: boolean } = {},
   ): Promise<void> {
-    if (mode === "chat") return;
+    if (mode === "chat") {
+      await this.dismissOnboardingModal(page);
+      await this.dismissOverlays(page);
+      if (!options.isContinuedConversation) {
+        const taskActiveIndicators =
+          selectors.taskActiveIndicators && selectors.taskActiveIndicators.length > 0
+            ? selectors.taskActiveIndicators
+            : [
+                "button.gem-segmented-button-action[aria-pressed='true']:has-text('Task')",
+                "button.gem-segmented-button-action[aria-pressed='true']:has-text('任务')",
+              ];
+        const taskActive = await findFirstVisible(page, taskActiveIndicators, 400);
+        if (taskActive) {
+          const chatChipSelectors = selectors.chatModeChips ?? [
+            "button.gem-segmented-button-action:has-text('Chat')",
+            "button[role='tab']:has-text('Chat')",
+            "button.gem-segmented-button-action:has-text('对话')",
+          ];
+          const chatBtn = await findFirstVisible(page, chatChipSelectors, 1500);
+          if (chatBtn) {
+            await chatBtn.locator.click().catch(() => undefined);
+            await sleep(500);
+            await this.dismissOnboardingModal(page);
+            await this.dismissOverlays(page);
+          }
+        }
+      }
+      return;
+    }
     if (mode === "task") {
       const activeIndicators =
         selectors.taskActiveIndicators && selectors.taskActiveIndicators.length > 0
@@ -707,6 +825,100 @@ export class GeminiEngine {
     await this.dismissOverlays(page);
   }
 
+  private async hasAttachmentRendered(
+    page: Page,
+    expectedFileNames: string[],
+    selectors: SelectorsConfig,
+  ): Promise<boolean> {
+    const indicators =
+      selectors.attachmentIndicators && selectors.attachmentIndicators.length > 0
+        ? selectors.attachmentIndicators
+        : [
+            "uploader-file-preview",
+            "file-preview",
+            "xap-file-preview",
+            "[data-test-id*='file-preview' i]",
+            "[data-test-id*='attachment' i]",
+            "button[aria-label*='Remove file' i]",
+            "button[aria-label*='移除']",
+          ];
+    if (await isAnyVisible(page, indicators, 250)) {
+      return true;
+    }
+    if (expectedFileNames.length > 0) {
+      const matched = await page
+        .evaluate((names: string[]) => {
+          const text = (document.body?.innerText || "").toLowerCase();
+          return names.some((n) => n && text.includes(n.toLowerCase()));
+        }, expectedFileNames)
+        .catch(() => false);
+      if (matched) return true;
+    }
+    return false;
+  }
+
+  private async waitForUploadSettled(
+    page: Page,
+    expectedFileNames: string[],
+    selectors: SelectorsConfig,
+    timeoutMs = 20_000,
+  ): Promise<boolean> {
+    await sleep(500);
+    const deadline = Date.now() + timeoutMs;
+    const attachDeadline = Date.now() + Math.min(10_000, timeoutMs);
+    const progressSel =
+      "[role='progressbar'], mat-progress-spinner, mat-progress-bar, .upload-progress, .loading-spinner";
+    let sawAttachment = false;
+
+    while (Date.now() < deadline) {
+      if (!sawAttachment) {
+        sawAttachment = await this.hasAttachmentRendered(page, expectedFileNames, selectors);
+      }
+      const uploading = await page
+        .locator(progressSel)
+        .first()
+        .isVisible({ timeout: 250 })
+        .catch(() => false);
+
+      if (sawAttachment && !uploading) {
+        await sleep(700);
+        return true;
+      }
+      if (!sawAttachment && !uploading && Date.now() > attachDeadline) {
+        return false;
+      }
+      await sleep(400);
+    }
+    return sawAttachment;
+  }
+
+  private async findBestFileInput(page: Page, selectors: SelectorsConfig, resolvedFiles: string[]): Promise<Locator | null> {
+    const exts = resolvedFiles.map((f) => path.extname(f).toLowerCase()).filter(Boolean);
+    const needDocSupport = exts.some(
+      (e) => ![".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".webm"].includes(e),
+    );
+    let fallbackLoc: Locator | null = null;
+
+    for (const inputSel of selectors.fileInput) {
+      const all = page.locator(inputSel);
+      const count = await all.count().catch(() => 0);
+      for (let i = 0; i < count; i += 1) {
+        const candidate = all.nth(i);
+        const accept = ((await candidate.getAttribute("accept").catch(() => "")) || "").toLowerCase();
+        if (!fallbackLoc) fallbackLoc = candidate;
+        const isMediaOnly =
+          accept.includes("image/*") && !accept.includes(".md") && !accept.includes(".txt") && !accept.includes(".pdf");
+        if (needDocSupport && isMediaOnly) {
+          continue;
+        }
+        if (exts.length === 0 || exts.every((e) => !accept || accept.includes(e) || accept.includes("*/*"))) {
+          return candidate;
+        }
+      }
+    }
+    return fallbackLoc;
+  }
+
   private async uploadFilesOnPage(
     page: Page,
     selectors: SelectorsConfig,
@@ -725,68 +937,73 @@ export class GeminiEngine {
       }
       return resolved;
     });
-
-    // Try direct hidden file input first
-    for (const inputSel of selectors.fileInput) {
-      const input = page.locator(inputSel).first();
-      if ((await input.count().catch(() => 0)) > 0) {
-        await input.setInputFiles(resolvedFiles);
-        await sleep(1200);
-        return;
-      }
+    if (resolvedFiles.length > 10) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Gemini 网页端单次消息最多上传 10 个文件（当前传入 ${resolvedFiles.length} 个），请分批上传或将文本/代码打包为单个压缩包。`,
+      );
     }
+    const expectedNames = resolvedFiles.map((f) => path.basename(f));
+    const settleTimeoutMs = Math.min(60_000, 18_000 + resolvedFiles.length * 3_000);
 
-    // Otherwise open upload menu and intercept file chooser
+    // Path 1 (Preferred): Real UI Upload & tools -> Upload files fileChooser path (matches human click flow)
     const uploadBtn = await findFirstVisible(page, selectors.uploadMenuButton, 2500);
-    if (!uploadBtn) {
-      const diag = await this.captureDiagnostics(page, taskId, "upload_button_missing");
-      throw new BridgeError("SELECTOR_FAILED", "未找到 Gemini 文件上传按钮。", diag);
-    }
+    if (uploadBtn) {
+      await uploadBtn.locator.click();
+      await sleep(400);
 
-    await uploadBtn.locator.click();
-    await sleep(400);
-
-    const uploadOption = await findFirstVisible(page, selectors.uploadFileOption, 2000);
-    if (uploadOption) {
-      const optDisabled =
-        (await uploadOption.locator.getAttribute("aria-disabled").catch(() => null)) === "true" ||
-        (await uploadOption.locator.isDisabled().catch(() => false));
-      if (optDisabled) {
-        await page.keyboard.press("Escape").catch(() => undefined);
-        const bannerText = (
-          await page
-            .locator("text=/until|Upgrade|Learn more|limit|上限|升级/i")
-            .first()
-            .innerText()
-            .catch(() => "")
-        ).trim();
-        throw new BridgeError(
-          "QUOTA_EXCEEDED",
-          `当前账号的上传入口已灰显禁用，可能已触达视频/媒体滚动限额${bannerText ? `（页面提示: ${bannerText.slice(0, 120)}）` : ""}。`,
-          { bannerText },
-        );
+      const uploadOption = await findFirstVisible(page, selectors.uploadFileOption, 2000);
+      if (uploadOption) {
+        const optDisabled =
+          (await uploadOption.locator.getAttribute("aria-disabled").catch(() => null)) === "true" ||
+          (await uploadOption.locator.isDisabled().catch(() => false));
+        if (optDisabled) {
+          await page.keyboard.press("Escape").catch(() => undefined);
+          const bannerText = (
+            await page
+              .locator("text=/until|Upgrade|Learn more|limit|上限|升级/i")
+              .first()
+              .innerText()
+              .catch(() => "")
+          ).trim();
+          throw new BridgeError(
+            "QUOTA_EXCEEDED",
+            `当前账号的上传入口已灰显禁用，可能已触达视频/媒体滚动限额${bannerText ? `（页面提示: ${bannerText.slice(0, 120)}）` : ""}。`,
+            { bannerText },
+          );
+        }
+        try {
+          const [fileChooser] = await Promise.all([
+            page.waitForEvent("filechooser", { timeout: 8000 }),
+            uploadOption.locator.click(),
+          ]);
+          await fileChooser.setFiles(resolvedFiles);
+          await this.waitForUploadSettled(page, expectedNames, selectors, settleTimeoutMs);
+          await this.dismissOverlays(page);
+          return;
+        } catch {
+          // Fall through to matched hidden file input only when fileChooser failed
+        }
       }
-      const [fileChooser] = await Promise.all([
-        page.waitForEvent("filechooser", { timeout: 8000 }),
-        uploadOption.locator.click(),
-      ]);
-      await fileChooser.setFiles(resolvedFiles);
-      await sleep(1500);
-      return;
+      await this.dismissOverlays(page);
     }
 
-    // Re-check file input after opening menu
-    for (const inputSel of selectors.fileInput) {
-      const input = page.locator(inputSel).first();
-      if ((await input.count().catch(() => 0)) > 0) {
-        await input.setInputFiles(resolvedFiles);
-        await sleep(1500);
+    // Path 2 (Fallback): Select accept-compatible hidden input[type='file']
+    const bestInput = await this.findBestFileInput(page, selectors, resolvedFiles);
+    if (bestInput) {
+      await bestInput.setInputFiles(resolvedFiles);
+      const attached = await this.waitForUploadSettled(page, expectedNames, selectors, settleTimeoutMs);
+      if (attached) {
         return;
       }
     }
 
-    const diag = await this.captureDiagnostics(page, taskId, "upload_option_missing");
-    throw new BridgeError("SELECTOR_FAILED", "已打开上传菜单但未能注入本地文件。", diag);
+    const diag = await this.captureDiagnostics(page, taskId, "upload_not_attached");
+    throw new BridgeError(
+      "SELECTOR_FAILED",
+      `尝试上传文件（${expectedNames.join(", ")}）但页面输入区未出现附件预览，请检查上传入口或文件类型限制。`,
+      diag,
+    );
   }
 
   private async inputAndSendPrompt(
@@ -794,6 +1011,7 @@ export class GeminiEngine {
     selectors: SelectorsConfig,
     prompt: string,
     taskId: string,
+    previousResponseCount = 0,
   ): Promise<void> {
     const inputFound = await findFirstVisible(page, selectors.promptInput, 5000);
     if (!inputFound) {
@@ -802,6 +1020,7 @@ export class GeminiEngine {
     }
 
     const input = inputFound.locator;
+    const hadRealConvId = hasRealConversationIdInUrl(page.url());
     await input.click();
     await sleep(150);
 
@@ -823,13 +1042,59 @@ export class GeminiEngine {
       }, prompt);
     }
 
-    await sleep(300);
+    await sleep(350);
 
-    const sendBtn = await findFirstVisible(page, selectors.sendButton, 2500);
+    const isSubmitted = async (): Promise<boolean> => {
+      const stillHasPrompt = await input
+        .evaluate((el) => ((el as HTMLElement).innerText || el.textContent || "").trim().length > 0)
+        .catch(() => false);
+      if (!stillHasPrompt) return true;
+      if (await isAnyVisible(page, selectors.stopButton, 400)) return true;
+      const latest = await this.getLatestResponseLocator(page, selectors);
+      if (latest && latest.count > previousResponseCount) return true;
+      if (!hadRealConvId && hasRealConversationIdInUrl(page.url())) return true;
+      return false;
+    };
+
+    const sendBtn = await findFirstVisible(page, selectors.sendButton, 3000);
     if (sendBtn) {
-      await sendBtn.locator.click();
-    } else {
-      await page.keyboard.press("Enter");
+      // Wait for Send button to finish attachment upload / become enabled (up to 20s)
+      const enableDeadline = Date.now() + 20_000;
+      while (Date.now() < enableDeadline) {
+        const isDisabled = await sendBtn.locator
+          .evaluate((el) => el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true")
+          .catch(() => false);
+        if (!isDisabled) break;
+        await sleep(300);
+      }
+    }
+
+    let sent = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (sendBtn) {
+        await sendBtn.locator.click().catch(() => undefined);
+        await sleep(900);
+        if (await isSubmitted()) {
+          sent = true;
+          break;
+        }
+      }
+      await input.focus().catch(() => undefined);
+      await page.keyboard.press("Enter").catch(() => undefined);
+      await sleep(900);
+      if (await isSubmitted()) {
+        sent = true;
+        break;
+      }
+    }
+
+    if (!sent) {
+      const diag = await this.captureDiagnostics(page, taskId, "send_not_submitted");
+      throw new BridgeError(
+        "SELECTOR_FAILED",
+        "已填入提示词并尝试发送，但输入框未清空且未进入生成状态（可能附件仍在上传、Send 按钮禁用或页面存在拦截弹窗）。",
+        diag,
+      );
     }
   }
 
@@ -854,8 +1119,11 @@ export class GeminiEngine {
     mode: InteractionMode,
     timeoutMs: number,
     accountId: string,
+    taskId = `wait-${Date.now()}`,
+    isNewConversation = false,
   ): Promise<{ latestResponse: Locator | null; quotaWarning?: string }> {
-    const deadline = Date.now() + timeoutMs;
+    const startTs = Date.now();
+    const deadline = startTs + timeoutMs;
     let sawGenerating = false;
     let stableTicks = 0;
     let lastTextLen = -1;
@@ -875,6 +1143,34 @@ export class GeminiEngine {
       }
 
       const stopVisible = await isAnyVisible(page, selectors.stopButton, 300);
+      const latest = await this.getLatestResponseLocator(page, selectors);
+      const hasNewResponse = latest !== null && latest.count > previousCount;
+
+      // Guard for Gemini Web 4 Neon Chat+Attachment backend hang:
+      // If Chat mode with a brand-new conversation stays in <pending-response> with 0 response containers
+      // and no /app/<id> navigation for 90s, abort early so caller can cleanly fallback without wasting 300s.
+      if (
+        mode === "chat" &&
+        isNewConversation &&
+        !hasNewResponse &&
+        Date.now() - startTs >= 90_000 &&
+        !hasRealConversationIdInUrl(page.url())
+      ) {
+        if (stopVisible) {
+          const stopLoc = await findFirstVisible(page, selectors.stopButton, 1000);
+          if (stopLoc) {
+            await stopLoc.locator.click().catch(() => undefined);
+            await sleep(500);
+          }
+        }
+        const diag = await this.captureDiagnostics(page, taskId, "chat_pending_stall");
+        throw new BridgeError(
+          "TIMEOUT",
+          `Chat 模式等待首字超过 90s 仍停留在 ${page.url()}（疑似 4 Neon Chat+附件服务端挂起），已提前中止以触发自动回退。`,
+          { currentUrl: page.url(), mode, quotaWarning, pendingStall: true, ...diag },
+        );
+      }
+
       if (stopVisible) {
         sawGenerating = true;
         stableTicks = 0;
@@ -882,8 +1178,22 @@ export class GeminiEngine {
         continue;
       }
 
-      const latest = await this.getLatestResponseLocator(page, selectors);
-      const hasNewResponse = latest !== null && latest.count > previousCount;
+      // Fail-fast guard: if a brand-new conversation has not entered generation, produced any response,
+      // or navigated to /app/<id> within 30s, capture diagnostics instead of burning 300s waiting.
+      if (
+        isNewConversation &&
+        !sawGenerating &&
+        !hasNewResponse &&
+        Date.now() - startTs >= 30_000 &&
+        !hasRealConversationIdInUrl(page.url())
+      ) {
+        const diag = await this.captureDiagnostics(page, taskId, "submission_stalled");
+        throw new BridgeError(
+          "TIMEOUT",
+          `新对话提交后 30s 内未进入生成状态且页面仍停留在 ${page.url()}（可能上传附件未完成或发送被拦截），已快速中止并保存诊断截图。`,
+          { currentUrl: page.url(), mode, quotaWarning, ...diag },
+        );
+      }
 
       if (hasNewResponse && latest) {
         const hasCopyBtn =
@@ -944,13 +1254,20 @@ export class GeminiEngine {
 
     const latest = await this.getLatestResponseLocator(page, selectors);
     if (latest && latest.count > previousCount) {
-      return { latestResponse: latest.locator, quotaWarning };
+      const stopStillVisible = await isAnyVisible(page, selectors.stopButton, 300);
+      const hasCopyBtn =
+        (await findFirstVisible(latest.locator, selectors.copyResponseButton, 300)) !== null;
+      const tailText = (await latest.locator.innerText().catch(() => "")).trim();
+      if (!stopStillVisible && (hasCopyBtn || tailText.length >= 120)) {
+        return { latestResponse: latest.locator, quotaWarning };
+      }
     }
 
+    const diag = await this.captureDiagnostics(page, taskId, "response_timeout");
     throw new BridgeError(
       "TIMEOUT",
       `等待 Gemini 回复超时（${Math.round(timeoutMs / 1000)}s）。如为长任务，请使用异步任务接口并轮询状态。`,
-      { currentUrl: page.url(), mode, quotaWarning },
+      { currentUrl: page.url(), mode, quotaWarning, ...diag },
     );
   }
 
@@ -1113,50 +1430,79 @@ export class GeminiEngine {
       await sleep(650);
     }
 
-    // Priority 1: Use Gemini's official Download button (captures full-size uncompressed image/video)
-    const dlBtns = latestResponse.locator(
-      "button[aria-label*='Download full size' i], button[aria-label*='Download' i], button[aria-label*='下载'], a[download]",
-    );
-    const dlCount = await dlBtns.count().catch(() => 0);
+    // Priority 1: Use Gemini's official Download button (captures full-size uncompressed image/video/Task artifacts)
+    const sanitizeDownloadName = (raw: string, fallback: string): string => {
+      const base = path.basename(raw.replace(/\\/g, "/")).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+      return base && base !== "." && base !== ".." ? base : fallback;
+    };
+    const seenDownloadNames = new Set<string>();
+    const dlButtonSelector =
+      "button[aria-label*='Download full size' i], button[aria-label*='Download' i], button[aria-label*='下载'], a[download]";
+    const scanScopes: Locator[] = [latestResponse];
+    for (const panelSel of selectors.canvasPanel) {
+      const panelLoc = page.locator(panelSel).first();
+      if (await panelLoc.isVisible().catch(() => false)) {
+        scanScopes.push(panelLoc);
+        break;
+      }
+    }
+
     let dlIdx = 1;
-    for (let i = 0; i < dlCount; i++) {
-      const btn = dlBtns.nth(i);
-      if (!(await btn.isVisible().catch(() => false))) continue;
-      try {
-        const [download] = await Promise.all([
-          page.waitForEvent("download", { timeout: 30000 }),
-          btn.click(),
-        ]);
-        const suggested = download.suggestedFilename() || `media-${String(dlIdx).padStart(2, "0")}.png`;
-        const ext = path.extname(suggested).toLowerCase() || ".png";
-        const kind: "image" | "video" | "file" = [".mp4", ".webm", ".mov"].includes(ext)
-          ? "video"
-          : [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)
-            ? "image"
-            : "file";
-        const safeName = `${kind}-${String(dlIdx++).padStart(2, "0")}${ext}`;
-        const targetPath = path.join(outDir, safeName);
-        await download.saveAs(targetPath);
-        if (fs.existsSync(targetPath)) {
-          const stat = fs.statSync(targetPath);
-          const minSize = kind === "file" ? 1 : 1024;
-          if (stat.size >= minSize) {
-            assets.push({
-              kind,
-              localPath: targetPath,
-              mimeType:
-                kind === "video"
-                  ? "video/mp4"
-                  : kind === "file"
-                    ? "application/octet-stream"
-                    : `image/${ext.replace(".", "")}`,
-              sizeBytes: stat.size,
-              sourceUrl: download.url() || "gemini-download-button",
-            });
+    for (const scope of scanScopes) {
+      const dlBtns = scope.locator(dlButtonSelector);
+      const dlCount = await dlBtns.count().catch(() => 0);
+      for (let i = 0; i < dlCount; i++) {
+        const btn = dlBtns.nth(i);
+        if (!(await btn.isVisible().catch(() => false))) continue;
+        try {
+          const [download] = await Promise.all([
+            page.waitForEvent("download", { timeout: 30000 }),
+            btn.click(),
+          ]);
+          const fallbackName = `media-${String(dlIdx).padStart(2, "0")}.png`;
+          const rawSuggested = download.suggestedFilename() || fallbackName;
+          const originalName = sanitizeDownloadName(rawSuggested, fallbackName);
+          const dedupeKey = originalName.toLowerCase();
+          if (seenDownloadNames.has(dedupeKey)) {
+            await download.cancel().catch(() => undefined);
+            continue;
           }
+          seenDownloadNames.add(dedupeKey);
+
+          const ext = path.extname(originalName).toLowerCase() || ".png";
+          const kind: "image" | "video" | "file" = [".mp4", ".webm", ".mov"].includes(ext)
+            ? "video"
+            : [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)
+              ? "image"
+              : "file";
+          const safeName =
+            kind === "file"
+              ? `dl-${String(dlIdx++).padStart(2, "0")}-${originalName}`
+              : `${kind}-${String(dlIdx++).padStart(2, "0")}${ext}`;
+          const targetPath = path.join(outDir, safeName);
+          await download.saveAs(targetPath);
+          if (fs.existsSync(targetPath)) {
+            const stat = fs.statSync(targetPath);
+            const minSize = kind === "file" ? 1 : 1024;
+            if (stat.size >= minSize) {
+              assets.push({
+                kind,
+                localPath: targetPath,
+                originalName,
+                mimeType:
+                  kind === "video"
+                    ? "video/mp4"
+                    : kind === "file"
+                      ? "application/octet-stream"
+                      : `image/${ext.replace(".", "")}`,
+                sizeBytes: stat.size,
+                sourceUrl: download.url() || "gemini-download-button",
+              });
+            }
+          }
+        } catch {
+          // Fall through to canvas/fetch extraction below
         }
-      } catch {
-        // Fall through to canvas/fetch extraction below
       }
     }
 
@@ -1598,17 +1944,43 @@ export class GeminiEngine {
         }
       }
 
-      await this.ensurePageLoaded(session, selectors, targetUrl);
+      await this.ensurePageLoaded(session, selectors, targetUrl, !options.conversationId);
       const page = session.page;
 
       let activeModel: string | undefined;
+      let activeThinkingLevel: ThinkingLevel | undefined;
       if (options.model && options.model.trim()) {
-        activeModel = await this.selectModelOnPage(page, selectors, options.model, taskId);
+        try {
+          activeModel = await this.selectModelOnPage(page, selectors, options.model, taskId);
+        } catch (err) {
+          // Graceful fallback for Free accounts that lack Deeper analysis / 4 Neon
+          if (
+            err instanceof BridgeError &&
+            err.code === "MODEL_NOT_FOUND" &&
+            /deeper analysis|neon/i.test(options.model)
+          ) {
+            appendLog(
+              this.paths,
+              "WARN",
+              `Account '${accountId}' does not expose '${options.model}'; keeping account default model`,
+            );
+            const picker = await findFirstVisible(page, selectors.modelPickerButton, 1000);
+            if (picker) {
+              activeModel = (await picker.locator.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+            }
+          } else {
+            throw err;
+          }
+        }
       } else {
         const picker = await findFirstVisible(page, selectors.modelPickerButton, 1000);
         if (picker) {
           activeModel = (await picker.locator.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
         }
+      }
+
+      if (options.thinkingLevel && mode === "chat") {
+        activeThinkingLevel = await this.selectThinkingLevelOnPage(page, selectors, options.thinkingLevel, taskId);
       }
 
       await this.selectModeOnPage(page, selectors, mode, taskId, {
@@ -1622,7 +1994,7 @@ export class GeminiEngine {
       const before = await this.getLatestResponseLocator(page, selectors);
       const previousCount = before?.count ?? 0;
 
-      await this.inputAndSendPrompt(page, selectors, options.prompt, taskId);
+      await this.inputAndSendPrompt(page, selectors, options.prompt, taskId, previousCount);
 
       const effectiveTimeout =
         options.timeoutMs ??
@@ -1639,6 +2011,8 @@ export class GeminiEngine {
         mode,
         effectiveTimeout,
         session.accountId,
+        taskId,
+        !options.conversationId,
       );
 
       const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors);
@@ -1697,6 +2071,7 @@ export class GeminiEngine {
         conversationUrl: finalUrl,
         modelRequested: options.model,
         modelActive: activeModel,
+        ...(activeThinkingLevel ? { thinkingLevelActive: activeThinkingLevel } : {}),
         mode,
         text,
         markdownSource: source,

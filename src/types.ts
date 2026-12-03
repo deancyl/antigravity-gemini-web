@@ -1,6 +1,7 @@
 export type WindowMode = "minimized" | "normal" | "headless";
 export type BrowserPreference = "chrome" | "edge";
 export type InteractionMode = "chat" | "task" | "deep_research" | "canvas" | "image" | "video";
+export type ThinkingLevel = "low" | "medium" | "high";
 export type TokenSaveTaskType =
   | "code"
   | "analyze"
@@ -8,8 +9,92 @@ export type TokenSaveTaskType =
   | "summarize"
   | "transform"
   | "research"
+  | "handoff"
+  | "review"
+  | "visual_qa"
   | "general";
+export type TokenSaveGitDiffMode = "all" | "unstaged" | "staged" | "head";
 export type TokenSaveModePreference = "auto" | "task" | "chat" | "deep_research" | "canvas";
+export type TokenSavePriority = "balanced" | "speed" | "quality";
+export type TokenSavePackZipOption = boolean | "auto";
+export type TokenSaveOutputFormat = "markdown" | "json";
+export type TokenSaveStage = "bundling" | "uploading" | "generating" | "downloading" | "auditing";
+export type TokenSaveSuiteChoice = "native_agy" | "main" | "mk1" | "mk2" | "goal";
+export type TokenSaveCacheZone = "green" | "yellow" | "red";
+export type TokenSaveArchetype =
+  | "quick_qa"
+  | "audit_readonly"
+  | "code_tool"
+  | "game_visual"
+  | "sys_kernel_debug"
+  | "colab_cloud_ai"
+  | "office_doc_dd";
+
+export interface TokenSaveAutoPlan {
+  recommendedSuite: TokenSaveSuiteChoice;
+  archetype: TokenSaveArchetype;
+  reason: string;
+  currentContextTokens?: number;
+  cacheZone: TokenSaveCacheZone;
+  cacheAction: "direct" | "prefer_speed_and_compact_after" | "compact_or_mk1_before_heavy";
+  isGitRepo: boolean;
+  gitChangedLines?: number;
+  mediaFileCount?: number;
+  suggestedTaskType?: TokenSaveTaskType;
+  suggestedParams?: Record<string, unknown>;
+  warnings: string[];
+}
+
+export type TokenSaveGoalStatus =
+  | "active"
+  | "converged"
+  | "halted_stagnant"
+  | "halted_max_rounds"
+  | "stopped";
+
+export type TokenSaveGoalVerdict =
+  | "converged"
+  | "continue"
+  | "need_evidence"
+  | "halted_stagnant"
+  | "halted_max_rounds";
+
+export interface TokenSaveGoalRoundRecord {
+  round: number;
+  kind: "edit" | "evidence";
+  timestamp: string;
+  taskId?: string;
+  conversationId?: string;
+  changedFiles: string[];
+  changedFilesHash: string;
+  verifyCommand?: string;
+  verifyExitCode?: number;
+  visualQaP0Count?: number;
+  passed: boolean;
+  failedChecks?: number;
+  passedChecks?: number;
+  errorSignature?: string;
+  errorTail?: string;
+  needFiles?: string[];
+  notes?: string;
+}
+
+export interface TokenSaveGoalState {
+  goalId: string;
+  goal: string;
+  workspaceRoot: string;
+  allowedPaths?: string[];
+  exitCriteria: string[];
+  maxRounds: number;
+  maxEvidenceRounds: number;
+  conversationId?: string;
+  status: TokenSaveGoalStatus;
+  baselineDir: string;
+  baselineFiles: Record<string, { existedBefore: boolean; backupPath?: string }>;
+  rounds: TokenSaveGoalRoundRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
 export type RoutingPolicy = "pro_first" | "free_first";
 export type AccountTier = "pro" | "free" | "unknown";
 
@@ -78,6 +163,9 @@ export interface BridgeConfig {
   responseTimeoutMs: number;
   longTaskTimeoutMs: number;
   mediaWaitTimeoutMs: number;
+  tokenSaveDefaultChatModel?: string;
+  tokenSaveDefaultChatThinkingLevel?: ThinkingLevel;
+  tokenSaveDefaultTaskModel?: string;
 }
 
 export interface SelectorsConfig {
@@ -90,12 +178,16 @@ export interface SelectorsConfig {
   stopButton: string[];
   modelPickerButton: string[];
   modelMenuItems: string[];
+  thinkingLevelTrigger?: string[];
+  thinkingLevelItems?: string[];
   toolsMenuButton: string[];
   moreToolsTrigger?: string[];
   uploadMenuButton: string[];
   uploadFileOption: string[];
   fileInput: string[];
   modeChips: Record<Exclude<InteractionMode, "chat">, string[]>;
+  chatModeChips?: string[];
+  attachmentIndicators?: string[];
   taskActiveIndicators?: string[];
   deepResearchConfirmButton: string[];
   responseContainers: string[];
@@ -135,6 +227,7 @@ export interface ConversationRecord {
   title?: string;
   model?: string;
   mode?: InteractionMode;
+  uploadedFileHashes?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }
@@ -150,6 +243,7 @@ export type TaskStatus =
 export interface MediaAsset {
   kind: "image" | "video" | "file";
   localPath: string;
+  originalName?: string;
   mimeType?: string;
   sizeBytes: number;
   sourceUrl?: string;
@@ -161,6 +255,7 @@ export interface AskResult {
   conversationUrl: string;
   modelRequested?: string;
   modelActive?: string;
+  thinkingLevelActive?: ThinkingLevel;
   mode: InteractionMode;
   text: string;
   markdownSource: "clipboard_hook" | "dom_fallback";
@@ -174,9 +269,12 @@ export interface AskResult {
 export interface TokenSaveBundleReport {
   uploadFiles: string[];
   bundleFilePath?: string;
+  format?: "markdown" | "zip";
   bundledFiles: Array<{ path: string; bytes: number; lines: number; truncated?: boolean }>;
   directFiles: Array<{ path: string; bytes: number }>;
   skippedFiles: Array<{ path: string; reason: string }>;
+  dedupSkippedCount?: number;
+  fileHashes?: Record<string, string>;
   totalInputBytes: number;
   estimatedInputTokensOffloaded: number;
 }
@@ -216,6 +314,24 @@ export interface TokenSaveStagedFile {
   bytes: number;
   lines: number;
   language?: string;
+  kind?: "file" | "patch";
+  source?: "markdown" | "download_file" | "download_zip";
+}
+
+export interface TokenSaveGitDiffMeta {
+  diffMode: TokenSaveGitDiffMode;
+  changedFiles: number;
+  changedLines: number;
+  truncated: boolean;
+  paths?: string[];
+}
+
+export interface TokenSaveHandoffMeta {
+  conversationId: string;
+  turnsIncluded: number;
+  bytes: number;
+  truncated: boolean;
+  artifactInlined?: string;
 }
 
 export interface TokenSaveDigest {
@@ -226,8 +342,10 @@ export interface TokenSaveDigest {
   conversationUrl: string;
   requestedMode: TokenSaveModePreference;
   actualMode: InteractionMode;
+  routeReason?: string;
   modeFallback?: { requested: InteractionMode; actual: InteractionMode; reason: string };
   modelActive?: string;
+  thinkingLevelActive?: ThinkingLevel;
   savedReportPath: string;
   summary: string;
   headings: TokenSaveHeading[];
@@ -239,9 +357,17 @@ export interface TokenSaveDigest {
     skippedCount: number;
     skippedFiles: Array<{ path: string; reason: string }>;
     bundleFilePath?: string;
+    format?: "markdown" | "zip";
+    dedupSkippedCount?: number;
   };
+  jsonReportPath?: string;
+  jsonTopLevelKeys?: string[];
+  jsonValid?: boolean;
   stagedDir?: string;
   stagedFiles: TokenSaveStagedFile[];
+  downloadedDocs?: Array<{ name: string; localPath: string; bytes: number }>;
+  gitDiffMeta?: TokenSaveGitDiffMeta;
+  handoffMeta?: TokenSaveHandoffMeta;
   media: MediaAsset[];
   audit: TokenSaveAuditResult;
   tokenLedger: TokenSaveLedger;
@@ -269,6 +395,7 @@ export interface TokenSaveApplyResult {
   files: TokenSaveDiffEntry[];
   appliedCount: number;
   audit: TokenSaveAuditResult;
+  autoFixHistory?: Array<{ attempt: number; fixTaskId: string; verifyPassed: boolean; error?: string }>;
   verify?: {
     command: string;
     exitCode: number;
@@ -282,6 +409,7 @@ export interface TaskRecord {
   type: "ask" | "deep_research" | "image" | "video" | "task" | "tokensave";
   accountId: string;
   status: TaskStatus;
+  stage?: TokenSaveStage;
   prompt: string;
   model?: string;
   mode: InteractionMode;
@@ -350,6 +478,7 @@ export interface AskOptions {
   account?: string;
   prompt: string;
   model?: string;
+  thinkingLevel?: ThinkingLevel;
   mode?: InteractionMode;
   gem?: string;
   files?: string[];

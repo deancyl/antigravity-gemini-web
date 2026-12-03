@@ -1,12 +1,15 @@
 {
   "name": "gemini-web",
   "displayName": "Gemini Web Bridge",
-  "description": "Use Gemini web (gemini.google.com) capabilities directly from Antigravity with isolated multi-account Chrome profiles, native Task & Chat mode token-saving offload (/gemini-web-tokensave), Pro-first smart routing, quota cooldown failover, Deep Research, Canvas, Gems, file uploads, and local image/video download.",
-  "version": "1.1.0",
+  "description": "Use Gemini web (gemini.google.com) capabilities directly from Antigravity with isolated multi-account Chrome profiles, unified auto router (/gemini-web-tokensave-auto), dual-brain evidence convergence loop (/gemini-web-tokensave-goal), native Task & Chat mode token-saving offload (/gemini-web-tokensave), zero-token local transcript handoff (/gemini-web-tokensave-mk1), dual-quota split & git-diff cross Code Review (/gemini-web-tokensave-mk2), Pro-first smart routing, quota cooldown failover, Deep Research, Canvas, Gems, file uploads, and local image/video download.",
+  "version": "1.3.0",
   "repository": "https://github.com/deancyl/antigravity-gemini-web",
   "suggestedPrompts": [
     "登录我的 Gemini 网页版账号并查看当前可用模型和模式",
+    "/gemini-web-tokensave-auto 自动判断当前任务最省 Token 且不降质量的执行模式",
+    "/gemini-web-tokensave-goal 深度排查并修复当前复杂 Bug，经本地实证验证闭环收敛",
     "/gemini-web-tokensave 分析当前目录核心代码并输出优化方案以节省 AGY Token",
-    "用 Gemini 网页版启动一个 Deep Research 深度研究任务或生成概念图"
+    "/gemini-web-tokensave-mk1 把当前会话现场零 Token 交接给 Gemini 网页端独立额度接着做",
+    "/gemini-web-tokensave-mk2 用 Gemini 网页端独立额度对我刚改的 git diff 做一次严格交叉 Code Review"
   ]
 }
