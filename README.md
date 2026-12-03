@@ -2,7 +2,7 @@
 
 An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, Pro-first smart routing, quota cooldown failover, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
 
-> **Full Documentation & Guides**: See the [GitHub Wiki](https://github.com/deancyl/antigravity-gemini-web/wiki) for detailed TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
+> **Full Documentation & Wiki**: See [docs/wiki/Home.md](./docs/wiki/Home.md) (ready for GitHub Wiki) for detailed TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
 
 ---
 
