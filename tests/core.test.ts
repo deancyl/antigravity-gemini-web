@@ -15,6 +15,7 @@ import {
   resolveAccountCandidates,
 } from "../src/account-router.js";
 import { detectBrowserExecutable } from "../src/browser-finder.js";
+import { ChromeManager } from "../src/chrome-manager.js";
 import {
   evaluateShutdownGuard,
   normalizeTokenSaveApplyBody,
@@ -1226,7 +1227,7 @@ test("cli: parseTokensaveRunArgs supports direct flags, repeatable context-path,
   assert.equal(parsed.output_path, "D:/repo/review.md");
   assert.equal(parsed.min_diff_lines, 100);
   assert.equal(parsed.mode, "auto");
-  assert.deepEqual(parsed.context_paths, ["a.ts", "b.ts"]);
+  assert.deepEqual(parsed.context_paths, [path.resolve("a.ts"), path.resolve("b.ts")]);
   assert.equal(parsed.wait_ms, 120000);
   assert.equal(parsed.goal, "审查安全漏洞");
 
@@ -1902,7 +1903,7 @@ test("cli: parseTokensaveRunArgs supports --input-dir/--context-paths and --git-
     "--git-diff-paths",
     "docs,scripts",
   ]);
-  assert.deepEqual(parsed.context_paths, ["src", "README.md"]);
+  assert.deepEqual(parsed.context_paths, [path.resolve("src"), path.resolve("README.md")]);
   assert.deepEqual(parsed.git_diff_paths, ["tools/gemini-web-bridge", "docs", "scripts"]);
   assert.throws(
     () => cliMod.parseTokensaveRunArgs(["--unknown-flag", "x"]),
@@ -2476,7 +2477,7 @@ test("tokensave-auto: classifyTokenSaveSuite routes all historical archetypes an
     });
     assert.equal(pGoalRed.recommendedSuite, "mk1");
     assert.equal(pGoalRed.cacheZone, "red");
-    assert.equal(pGoalRed.cacheAction, "compact_or_mk1_before_heavy");
+    assert.equal(pGoalRed.cacheAction, "spawn_fresh_subagent_with_mk1");
 
     // 5. Yellow zone (105k) readonly audit -> stays main, suggests priority=speed
     const pAuditYellow = classifyTokenSaveSuite({
@@ -2674,10 +2675,30 @@ test("engine & tokensave: dual-clock liveness timeout and dynamic workload timeo
     }),
     "idle_stalled",
   );
-  // Crossing hard ceiling returns hard_timeout
+  // Crossing hard ceiling while actively streaming (idle < 30s) gets bounded +180s grace, then hard_timeout
+  assert.equal(
+    evaluateLivenessTimeout({
+      elapsedMs: 650_000,
+      idleMs: 2_000,
+      timeoutMs: 600_000,
+      idleTimeoutMs: 180_000,
+      hasObservedStart: true,
+    }),
+    "continue",
+  );
   assert.equal(
     evaluateLivenessTimeout({
       elapsedMs: 600_000,
+      idleMs: 45_000,
+      timeoutMs: 600_000,
+      idleTimeoutMs: 180_000,
+      hasObservedStart: true,
+    }),
+    "hard_timeout",
+  );
+  assert.equal(
+    evaluateLivenessTimeout({
+      elapsedMs: 780_000,
       idleMs: 2_000,
       timeoutMs: 600_000,
       idleTimeoutMs: 180_000,
@@ -2972,4 +2993,149 @@ test("tokensave & orchestrator: Chat short refusal detection, high thinking defa
   assert.equal(goalPlan.recommendedSuite, "goal");
   assert.ok(goalPlan.constraints?.some((c) => c.includes("gemini-web-tokensave-goal/SKILL.md")));
   assert.ok(goalPlan.commandTemplate?.includes("tokensave-goal init"));
+});
+
+test("v1.4.2 Q1-Q4 fixes: red-zone subagent routing, CLI apply/path resolution, harvest ledger restore, streaming grace, and lock visibility", async () => {
+  const cliMod = await import("../src/cli.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-q1q4-"));
+  try {
+    // Q1: red cacheZone (>=140k) routes heavy main/mk2/goal to spawn_fresh_subagent_with_mk1
+    const convRed = "conv-red-subagent";
+    const logsDir = path.join(tmp, convRed, ".system_generated", "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, "transcript.jsonl"),
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 9_000, cache_read_tokens: 410_000 }),
+      "utf8",
+    );
+    const heavyMainRed = classifyTokenSaveSuite({
+      goal: "只读架构审计当前核心模块，不要修改代码",
+      conversationId: convRed,
+      brainRoot: tmp,
+    });
+    assert.equal(heavyMainRed.cacheZone, "red");
+    assert.equal(heavyMainRed.recommendedSuite, "main");
+    assert.equal(heavyMainRed.cacheAction, "spawn_fresh_subagent_with_mk1");
+
+    const quickRed = classifyTokenSaveSuite({
+      goal: "解释一下 Record 类型",
+      conversationId: convRed,
+      brainRoot: tmp,
+    });
+    assert.equal(quickRed.recommendedSuite, "native_agy");
+    assert.equal(quickRed.cacheAction, "compact_or_mk1_before_heavy");
+
+    // Q2: parseTokensaveApplyArgs supports --workspace/--target/--repo/--help/-h and lists valid flags on error
+    const applyAlias = cliMod.parseTokensaveApplyArgs(["--task-id", "ts-101", "--target", "rel/repo", "--apply"]);
+    assert.equal(applyAlias.workspace_root, path.resolve("rel/repo"));
+    assert.equal(applyAlias.dry_run, false);
+    const applyWorkspace = cliMod.parseTokensaveApplyArgs(["--task-id", "ts-101", "--workspace", "D:/sample-repo", "--dry-run"]);
+    assert.equal(applyWorkspace.workspace_root, "D:/sample-repo");
+    const applyRepo = cliMod.parseTokensaveApplyArgs(["--task-id", "ts-101", "--repo", "rel/subrepo"]);
+    assert.equal(applyRepo.workspace_root, path.resolve("rel/subrepo"));
+    const applyHelp = cliMod.parseTokensaveApplyArgs(["--help"]);
+    assert.equal(applyHelp.help, true);
+    assert.ok(String(applyHelp.usage).includes("--workspace"));
+    assert.throws(() => cliMod.parseTokensaveApplyArgs(["--bad-flag"]), /合法参数:.*--workspace/);
+
+    // Q2: relative --context-path & --output resolve against --workspace when supplied
+    const wsDir = path.join(tmp, "sample-ws");
+    const runRel = cliMod.parseTokensaveRunArgs([
+      "--task-type",
+      "code",
+      "--workspace",
+      wsDir,
+      "--context-path",
+      "src/app.ts",
+      "--output",
+      "reports/out.md",
+      "--allow-parallel",
+      "--goal",
+      "Audit relative paths",
+    ]);
+    assert.equal(runRel.workspace_root, path.resolve(wsDir));
+    assert.deepEqual(runRel.context_paths, [path.resolve(wsDir, "src/app.ts")]);
+    assert.equal(runRel.output_path, path.resolve(wsDir, "reports/out.md"));
+    assert.equal(runRel.allow_parallel, true);
+
+    const harvestRel = cliMod.parseTokensaveHarvestArgs([
+      "--task-id",
+      "ts-101",
+      "--workspace",
+      wsDir,
+      "--output",
+      "reports/harvest.md",
+    ]);
+    assert.equal(harvestRel.output_path, path.resolve(wsDir, "reports/harvest.md"));
+
+    // Q3: materializeAndAuditOutput restores offloadedInputTokensEst when bundle is absent (harvest path)
+    const root = createTempToolRoot();
+    try {
+      const paths = buildPaths(root);
+      const harvestedDigest = materializeAndAuditOutput({
+        paths,
+        taskId: "ts-harvest-ledger",
+        goal: "Recover timed-out audit",
+        taskType: "analyze",
+        requestedMode: "auto",
+        actualMode: "task",
+        offloadedInputTokensEst: 18_500,
+        askResult: {
+          accountId: "pro_sample",
+          conversationId: "conv-h1",
+          conversationUrl: "https://gemini.google.com/app/conv-h1",
+          mode: "task",
+          text: "## Executive Summary\n- Recovered full report after timeout.\n",
+          markdownSource: "clipboard_hook",
+          media: [],
+          durationMs: 25_000,
+        },
+      });
+      assert.equal(harvestedDigest.tokenLedger.offloadedInputTokensEst, 18_500);
+      assert.ok(harvestedDigest.tokenLedger.netAgyTokensSavedEst > 15_000);
+      assert.equal(harvestedDigest.tokenLedger.belowBreakEven, false);
+
+      // Q4: ChromeManager exposes getLockedAccounts() for lock-aware routing
+      const store = new StateStore(paths, "default");
+      const cm = new ChromeManager(
+        paths,
+        {
+          daemonHost: "127.0.0.1",
+          daemonPort: 28790,
+          cdpPortBase: 29222,
+          defaultAccount: "default",
+          preferredBrowser: "chrome",
+          chromeExecutablePath: "",
+          windowMode: "headless",
+          language: "en",
+          proxyServer: "",
+          navigationTimeoutMs: 45_000,
+          responseTimeoutMs: 180_000,
+          longTaskTimeoutMs: 900_000,
+          mediaWaitTimeoutMs: 180_000,
+          idleSessionMinutes: 0,
+          routingPolicy: "pro_first",
+          tierRefreshHours: 24,
+          tierReconcileIntervalMinutes: 0,
+          maxGlobalConcurrency: 2,
+          minGlobalStaggerMs: 0,
+          minAccountIntervalMs: 0,
+          maxRequestsPerMinute: 6,
+          maxRequestsPerHourPerAccount: 30,
+          circuitBreakerMinutes: 10,
+          quotaCooldownMinutes: { chat: 30, task: 60, image: 60, canvas: 60, deep_research: 120, video: 360 },
+        },
+        store,
+      );
+      try {
+        assert.equal(cm.getLockedAccounts().size, 0);
+      } finally {
+        await cm.closeAllSessions({ stopReaper: true });
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -20,8 +20,8 @@ node "<plugin_root>/cli.mjs" tokensave-classify --goal '<user goal>' --workspace
 *(Or call MCP `gemini_web_tokensave_auto_plan`.)*
 
 ## Step 2: Enforce `cacheZone` & Execute `recommendedSuite`
-- **Cache Guard**: `green` (`<80k`): run directly. `yellow` (`80k–140k`): keep `--priority speed`, avoid mid-task switching, `/compact` after milestone. `red` (`>=140k`): NEVER start a new `goal` loop; recommend `/compact` first or run MK1 `tokensave-handoff`.
+- **Cache Guard**: `green` (`<80k`): run directly. `yellow` (`80k–140k`): keep `--priority speed`, avoid mid-task switching, `/compact` after milestone. `red` (`>=140k`): NEVER run a new `goal` loop or heavy `main`/`mk2` offload inline—when `cacheAction === "spawn_fresh_subagent_with_mk1"`, run 0-token MK1 `tokensave-handoff` and delegate to a fresh self-subagent with the `PROJECT_HANDOFF.md` path + persisted `goalId` (zero interruption; fall back to `/compact` only if subagent delegation is unavailable).
 - **Direct Execution (`native_agy` | `main` | `mk1` | `mk2`)**:
   - `native_agy`: Complete directly in AGY (no offload).
-  - `main` / `mk1` / `mk2`: **No extra `SKILL.md` read needed**—strictly obey every item in `plan.constraints` and execute `plan.commandTemplate` (use PowerShell single quotes around `--goal '...'`, `NotificationTimeoutSeconds: 600` for `Task+ZIP`, and `tokensave-harvest` first if a `TIMEOUT` preserves `conversationId`).
+  - `main` / `mk1` / `mk2`: **No extra `SKILL.md` read needed**—strictly obey every item in `plan.constraints` and execute `plan.commandTemplate` (use PowerShell single quotes around `--goal '...'`, `NotificationTimeoutSeconds: 840` for `Task+ZIP`, and `tokensave-harvest` first if a `TIMEOUT` preserves `conversationId`).
 - **`goal` Suite**: Read `../gemini-web-tokensave-goal/SKILL.md` and strictly execute the 5-step convergence loop + 5 Safety Iron Gates (`init` -> `snapshot` -> `run` -> local verify -> `record`).

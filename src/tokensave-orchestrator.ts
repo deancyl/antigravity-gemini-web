@@ -193,7 +193,7 @@ export function classifyTokenSaveSuite(options: {
       : currentContextTokens !== undefined && currentContextTokens >= 80_000
         ? "yellow"
         : "green";
-  const cacheAction: TokenSaveAutoPlan["cacheAction"] =
+  let cacheAction: TokenSaveAutoPlan["cacheAction"] =
     cacheZone === "red"
       ? "compact_or_mk1_before_heavy"
       : cacheZone === "yellow"
@@ -315,13 +315,26 @@ export function classifyTokenSaveSuite(options: {
       `当前主会话上下文约 ${Math.round((currentContextTokens ?? 0) / 1000)}k（黄区 80k-140k）：不强切会话以防偏题，已建议 priority=speed 保缓存；本阶段完成后建议 /compact。`,
     );
   } else if (cacheZone === "red" && recommendedSuite !== "native_agy") {
+    const isHeavyRedTask =
+      recommendedSuite === "goal" ||
+      recommendedSuite === "mk2" ||
+      (recommendedSuite === "main" &&
+        (suggestedTaskType === "code" ||
+          suggestedTaskType === "analyze" ||
+          suggestedTaskType === "draft" ||
+          suggestedTaskType === "review"));
+    if (isHeavyRedTask) {
+      cacheAction = "spawn_fresh_subagent_with_mk1";
+    }
     if (recommendedSuite === "goal") {
       recommendedSuite = "mk1";
       reason = "red_context_zone_block_new_goal_loop_slice_first";
       suggestedTaskType = "handoff";
     }
     warnings.push(
-      `当前主会话上下文已达 ${Math.round((currentContextTokens ?? 0) / 1000)}k（红区 >=140k）：禁止直接开启重型多轮循环以免缓存清零与注意力衰减；请先执行 /compact（最稳不偏题）或用 MK1 生成四锚点 HANDOFF.md 切全新 28k 会话。`,
+      isHeavyRedTask
+        ? `当前主会话上下文已达 ${Math.round((currentContextTokens ?? 0) / 1000)}k（红区 >=140k）：零打断优先执行 MK1 生成四锚点 HANDOFF.md 并派发全新子会话/子 Agent 承接重型任务或循环（保留主会话缓存、避免 ~400k 缓存失效率重算）；仅当运行环境不支持子 Agent 时回退 /compact。`
+        : `当前主会话上下文已达 ${Math.round((currentContextTokens ?? 0) / 1000)}k（红区 >=140k）：建议优先使用 MK1 四锚点 HANDOFF.md 切全新低上下文会话，或仅在无法派发子 Agent 时回退 /compact。`,
     );
   }
 
@@ -338,7 +351,7 @@ export function classifyTokenSaveSuite(options: {
       constraints.push("Office 批处理解耦：由 Gemini Web 输出 --output-format json (report.json)，本地脚本填入原始模板，再将渲染图交由 visual_qa 验收。");
     }
     if (suggestedParams.extract_files === true) {
-      constraints.push("代码落盘门禁：先核查 audit.passed 与 citationAudit.suspects，再 tokensave-apply --dry-run，最后 --apply --verify-cmd 验收。");
+      constraints.push("代码落盘门禁：先核查 audit.passed 与 citationAudit.suspects，再 tokensave-apply --task-id <tid> --workspace <repo> --dry-run，最后 --apply --verify-cmd 验收。");
     }
   } else if (recommendedSuite === "mk1") {
     constraints.push("MK1 四锚点交接：必须传入 --goal-anchor 锁定不可变目标，并用 --ruled-out 记录已排除假设（仅读 compact transcript.jsonl，严禁读 transcript_full.jsonl）。");

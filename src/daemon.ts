@@ -530,7 +530,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           model,
           conversationId,
           allowParallel,
-          busyAccounts: guard.getBusyAccounts(),
+          busyAccounts: new Set([...guard.getBusyAccounts(), ...chromeManager.getLockedAccounts()]),
         });
         const accountId = routePreview.candidates[0];
         const taskId = `task-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
@@ -615,7 +615,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           mode: "deep_research",
           model,
           allowParallel,
-          busyAccounts: guard.getBusyAccounts(),
+          busyAccounts: new Set([...guard.getBusyAccounts(), ...chromeManager.getLockedAccounts()]),
         });
         const accountId = routePreview.candidates[0];
         const autoStart = body.autoStart !== false;
@@ -967,7 +967,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             model,
             conversationId,
             allowParallel,
-            busyAccounts: guard.getBusyAccounts(),
+            busyAccounts: new Set([...guard.getBusyAccounts(), ...chromeManager.getLockedAccounts()]),
           });
           previewAccount = preview.candidates[0] || previewAccount;
         } catch {
@@ -1009,6 +1009,12 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             ...(maxSummaryChars ? { maxSummaryChars } : {}),
             ...(workspaceRootForAudit ? { workspaceRoot: workspaceRootForAudit } : {}),
             ...(Object.keys(bundledFileLineCounts).length > 0 ? { bundledFileLineCounts } : {}),
+            ...(bundle?.estimatedInputTokensOffloaded !== undefined
+              ? { offloadedInputTokensEst: bundle.estimatedInputTokensOffloaded }
+              : {}),
+            ...(bundle
+              ? { bundledBytes: bundle.totalInputBytes, bundledFileCount: bundle.bundledFiles.length }
+              : {}),
           },
           createdAt: now,
           updatedAt: now,
@@ -1675,6 +1681,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           maxSummaryChars,
           workspaceRoot,
           bundledFileLineCounts: meta?.bundledFileLineCounts,
+          offloadedInputTokensEst: meta?.offloadedInputTokensEst,
         });
 
         await store.mutate((draft) => {

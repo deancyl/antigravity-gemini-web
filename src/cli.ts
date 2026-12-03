@@ -21,6 +21,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function resolveCliPath(raw: string, baseDir?: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return trimmed;
+  if (path.isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  return path.resolve(baseDir || process.cwd(), trimmed);
+}
+
 export function expandEqFlags(rawArgs: string[]): string[] {
   const out: string[] = [];
   for (const tk of rawArgs) {
@@ -169,6 +178,13 @@ export function parseTokensaveHarvestArgs(rawArgs: string[]): Record<string, unk
       "INVALID_INPUT",
       "用法: node cli.mjs tokensave-harvest --task-id <id> 或 --conversation-id <id> [--account <acc>] [--output <path>]",
     );
+  }
+  if (typeof out.workspace_root === "string" && out.workspace_root.trim()) {
+    out.workspace_root = resolveCliPath(out.workspace_root);
+  }
+  const harvestBase = typeof out.workspace_root === "string" && out.workspace_root ? out.workspace_root : undefined;
+  if (typeof out.output_path === "string" && out.output_path.trim()) {
+    out.output_path = resolveCliPath(out.output_path, harvestBase);
   }
   return out;
 }
@@ -390,6 +406,9 @@ export function parseTokensaveRunArgs(rawArgs: string[]): Record<string, unknown
         i += 1;
         break;
       }
+      case "--allow-parallel":
+        overrides.allow_parallel = true;
+        break;
       case "--async":
         overrides.async = true;
         break;
@@ -409,19 +428,36 @@ export function parseTokensaveRunArgs(rawArgs: string[]): Record<string, unknown
       default:
         throw new BridgeError(
           "INVALID_INPUT",
-          `不支持的参数: ${token}。合法参数: --task-type, --goal, --context-path (--input-dir/--input-file), --pack-zip, --git-diff-repo, --git-diff-mode, --git-diff-path, --handoff-conversation-id, --output, --mode, --model, --thinking-level, --priority, --extract-files, --wait-ms, --min-diff-lines, --payload`,
+          `不支持的参数: ${token}。合法参数: --task-type, --goal, --context-path (--input-dir/--input-file), --pack-zip, --git-diff-repo, --git-diff-mode, --git-diff-path, --handoff-conversation-id, --output, --workspace (--workspace-root), --mode, --model, --thinking-level, --priority, --allow-parallel, --extract-files, --wait-ms, --timeout-sec, --max-wait-sec, --min-diff-lines, --payload`,
         );
     }
   }
 
   const merged: Record<string, unknown> = { ...base, ...overrides };
+  if (typeof merged.workspace_root === "string" && merged.workspace_root.trim()) {
+    merged.workspace_root = resolveCliPath(merged.workspace_root);
+  } else if (typeof merged.workspaceRoot === "string" && merged.workspaceRoot.trim()) {
+    merged.workspaceRoot = resolveCliPath(merged.workspaceRoot);
+  }
+  const pathBase =
+    typeof merged.workspace_root === "string" && merged.workspace_root
+      ? merged.workspace_root
+      : typeof merged.workspaceRoot === "string" && merged.workspaceRoot
+        ? merged.workspaceRoot
+        : undefined;
+  if (typeof merged.git_diff_repo === "string" && merged.git_diff_repo.trim()) {
+    merged.git_diff_repo = resolveCliPath(merged.git_diff_repo, pathBase);
+  }
+  if (typeof merged.output_path === "string" && merged.output_path.trim()) {
+    merged.output_path = resolveCliPath(merged.output_path, pathBase);
+  }
   if (contextPaths.length > 0) {
     const existing = Array.isArray(merged.context_paths)
       ? merged.context_paths.map(String)
       : Array.isArray(merged.contextPaths)
         ? merged.contextPaths.map(String)
         : [];
-    merged.context_paths = [...existing, ...contextPaths];
+    merged.context_paths = [...existing, ...contextPaths].map((p) => resolveCliPath(p, pathBase));
   }
   if (gitDiffPaths.length > 0) {
     const existing = Array.isArray(merged.git_diff_paths)
@@ -475,10 +511,20 @@ export function parseTokensaveApplyArgs(rawArgs: string[]): Record<string, unkno
         overrides.task_id = readVal(token, i);
         i += 1;
         break;
+      case "--workspace":
       case "--workspace-root":
-        overrides.workspace_root = readVal(token, i);
+      case "--target":
+      case "--repo":
+        overrides.workspace_root = resolveCliPath(readVal(token, i));
         i += 1;
         break;
+      case "--help":
+      case "-h":
+        return {
+          help: true,
+          usage:
+            "用法: node cli.mjs tokensave-apply --task-id <id> --workspace <repo> [--dry-run|--apply] [--file <rel>] [--allowed-path <dir>] [--verify-cmd '<cmd>'] [--auto-fix-retries 0..2] [--force] [--no-rollback] [--rollback] [--payload <file.json>]",
+        };
       case "--file":
         files.push(readVal(token, i));
         i += 1;
@@ -520,11 +566,19 @@ export function parseTokensaveApplyArgs(rawArgs: string[]): Record<string, unkno
         overrides.rollback = true;
         break;
       default:
-        throw new BridgeError("INVALID_INPUT", `不支持的参数: ${token}`);
+        throw new BridgeError(
+          "INVALID_INPUT",
+          `不支持的参数: ${token}。合法参数: --task-id, --workspace (--workspace-root/--target/--repo), --dry-run, --apply, --file, --allowed-path, --verify-cmd, --auto-fix-retries, --force, --no-rollback, --rollback, --payload, --help`,
+        );
     }
   }
 
   const merged: Record<string, unknown> = { ...base, ...overrides };
+  if (typeof merged.workspace_root === "string" && merged.workspace_root.trim()) {
+    merged.workspace_root = resolveCliPath(merged.workspace_root);
+  } else if (typeof merged.workspaceRoot === "string" && merged.workspaceRoot.trim()) {
+    merged.workspaceRoot = resolveCliPath(merged.workspaceRoot);
+  }
   if (files.length > 0) {
     const existing = Array.isArray(merged.files) ? merged.files.map(String) : [];
     merged.files = [...existing, ...files];
@@ -765,7 +819,7 @@ export async function main(): Promise<void> {
         ? body.max_wait_sec
         : typeof body.maxWaitSec === "number"
           ? body.maxWaitSec
-          : 780;
+          : 960;
     const totalPollBudgetMs = Math.max(waitMs + 480_000, Math.max(60, rawMaxWaitSec) * 1000);
     if (
       body.async !== true &&
@@ -877,6 +931,10 @@ export async function main(): Promise<void> {
 
   if (command === "tokensave-apply") {
     const body = parseTokensaveApplyArgs(restArgs.slice(1));
+    if (body.help === true) {
+      console.log(String(body.usage || ""));
+      return;
+    }
     const res = await client.request<Record<string, unknown>>("POST", "/api/tokensave/apply", body, 180_000);
     console.log(JSON.stringify(res, null, 2));
     if (res.ok === false) {

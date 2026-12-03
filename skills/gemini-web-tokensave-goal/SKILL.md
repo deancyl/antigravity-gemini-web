@@ -34,10 +34,10 @@ Send the relevant minimal context (default `pack_zip: "auto"` preserves director
 ```powershell
 node "<plugin_root>/cli.mjs" tokensave-run --task-type code --extract-files --goal-round <k> --exit-criteria '<criterion>' --context-path "<path>" [--conversation-id "<conv_id>"] --output "<round_k_report.md>" --goal '<prompt>'
 ```
-*(Set `NotificationTimeoutSeconds: 600` for heavy `Task + ZIP` jobs; live `stderr` heartbeats report `phase=thinking|streaming chars=...`. Do NOT poll manually while heartbeats advance. If a rare `TIMEOUT` occurs after `/app/<id>` was created, run `cli.mjs tokensave-harvest --task-id "<id>"` first for 0-quota recovery before retrying.)*
+*(Set `NotificationTimeoutSeconds: 840` for heavy `Task + ZIP` jobs; live `stderr` heartbeats report `phase=thinking|streaming chars=...`. Do NOT poll manually while heartbeats advance. If a rare `TIMEOUT` occurs after `/app/<id>` was created, run `cli.mjs tokensave-harvest --task-id "<id>"` first for 0-quota recovery before retrying.)*
 
 ### Step 2: Local Critical Review (NEVER Blindly Trust Cloud Output)
-Inspect ONLY the compact digest (`audit`, `citationAudit`, `stagedFiles`, `summary`) and run `tokensave-apply --dry-run` (or read targeted sections via `tokensave-section`):
+Inspect ONLY the compact digest (`audit`, `citationAudit`, `stagedFiles`, `summary`) and run `tokensave-apply --task-id "<tid>" --workspace "<repo>" --dry-run` (or read targeted sections via `tokensave-section`):
 - Check `citationAudit.suspects` first (0-token mechanical line/file validator flags out-of-range line numbers or missing paths automatically), and spot-check key P0 claims locally (zero hallucination).
 - Verify changes stay strictly scoped to the immutable goal (zero drift).
 - **Cloud-Requested Evidence (`need_files`)**: If Gemini Web reports insufficient evidence and emits a ```` ```need_files ```` list, do NOT guess-edit — gather those exact files or run a read-only probe, record an `evidence` round (`--kind evidence`, does not consume stagnation count), and feed them back to the same `conversationId`.
@@ -45,7 +45,7 @@ Inspect ONLY the compact digest (`audit`, `citationAudit`, `stagedFiles`, `summa
 ### Step 3: Safe Local Execution & Empirical Lab Verification
 1. Snapshot target files before first mutation:
    `node "<plugin_root>/cli.mjs" tokensave-goal snapshot --goal-id "<gid>" --file "<relpath>"`
-2. Prefer zero-output-token atomic apply (`tokensave-apply --apply --allowed-path "<subdir>" --verify-cmd "<cmd>"`) when staged blocks pass QA; for tiny targeted surgical edits, apply locally via `mcp_agy-fast_fast_apply_edits`.
+2. Prefer zero-output-token atomic apply (`tokensave-apply --task-id "<tid>" --workspace "<repo>" --apply --allowed-path "<subdir>" --verify-cmd "<cmd>"`) when staged blocks pass QA; for tiny targeted surgical edits, apply locally via `mcp_agy-fast_fast_apply_edits`.
 3. Run the real local verification command (build / unit tests / Godot probe / headless smoke) and capture real exit code + concise failure tail (`<= 3.5KB`). For UI/rendering/document layout checks, offload up to 10 rendered PNGs to `visual_qa`.
 
 ### Step 4: Record Evidence & Obey Circuit Breaker Verdict
@@ -56,4 +56,4 @@ Follow the returned `verdict` strictly:
 - **`converged`**: Stop loop and deliver final report (per-round evidence chain + verification outputs + Token ledger).
 - **`continue` / `need_evidence`**: Feed the returned compact `nextPrompt` (plus ONLY newly changed/missing files or rendered PNGs) back to the SAME `conversationId` for Round `k+1`.
 - **`halted_stagnant`** (dual-factor same error with no improvement, or `k-2` oscillation) or **`halted_max_rounds`**: **STOP IMMEDIATELY**. Roll back broken edits (`tokensave-goal rollback --goal-id "<gid>"` if workspace is dirty) and present the ruled-out hypotheses + exact remaining blocker to the user.
-- **Context Safety**: If the main AGY session approaches `>= 110k` mid-loop, pause and recommend `/compact` or MK1 anchored handoff (persisted `goalId` lets the next session resume seamlessly).
+- **Context Safety**: If the main AGY session reaches red zone (`>= 140k`) mid-loop, run 0-token MK1 `tokensave-handoff` and delegate remaining rounds to a fresh self-subagent using the persisted `goalId` (zero interruption; fall back to `/compact` only if subagent delegation is unavailable).

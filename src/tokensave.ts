@@ -2611,6 +2611,7 @@ export function materializeAndAuditOutput(options: {
   maxSummaryChars?: number;
   workspaceRoot?: string;
   bundledFileLineCounts?: Record<string, number>;
+  offloadedInputTokensEst?: number;
 }): TokenSaveDigest {
   const outDir = resolveOutputDir(options.paths, options.taskId);
   const fullParts: string[] = [];
@@ -2861,7 +2862,8 @@ export function materializeAndAuditOutput(options: {
 
   const audit = auditStagedFiles(stagedFiles, reportIssues);
 
-  const offloadedInputTokensEst = options.bundle?.estimatedInputTokensOffloaded ?? 0;
+  const offloadedInputTokensEst =
+    options.bundle?.estimatedInputTokensOffloaded ?? options.offloadedInputTokensEst ?? 0;
   const offloadedOutputTokensEst = estimateTokens(fullMarkdown);
   const reportLines = fullMarkdown.split(/\r?\n/).length;
 

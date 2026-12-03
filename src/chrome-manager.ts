@@ -210,6 +210,10 @@ export class ChromeManager {
     }
   }
 
+  getLockedAccounts(): Set<string> {
+    return new Set(this.locks.keys());
+  }
+
   /**
    * On Windows, Chrome may leave windowless background processes (MainWindowHandle == 0,
    * e.g. via --restart or background apps) holding an isolated profile lock even after

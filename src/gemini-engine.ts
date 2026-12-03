@@ -46,8 +46,12 @@ export function evaluateLivenessTimeout(params: {
   timeoutMs: number;
   idleTimeoutMs: number;
   hasObservedStart: boolean;
+  streamingGraceMs?: number;
 }): "continue" | "idle_stalled" | "hard_timeout" {
-  if (params.elapsedMs >= params.timeoutMs) {
+  const graceMs = Math.max(0, params.streamingGraceMs ?? 180_000);
+  const activelyStreaming = params.hasObservedStart && params.idleMs < 30_000;
+  const effectiveCeilingMs = activelyStreaming ? params.timeoutMs + graceMs : params.timeoutMs;
+  if (params.elapsedMs >= effectiveCeilingMs) {
     return "hard_timeout";
   }
   if (params.hasObservedStart && params.idleTimeoutMs > 0 && params.idleMs >= params.idleTimeoutMs) {
@@ -1997,7 +2001,7 @@ export class GeminiEngine {
         model: options.model,
         conversationId: options.conversationId,
         allowParallel,
-        busyAccounts: this.guard.getBusyAccounts(),
+        busyAccounts: new Set([...this.guard.getBusyAccounts(), ...this.chromeManager.getLockedAccounts()]),
       });
     } catch (err) {
       // Layer 2: Before throwing ALL_ACCOUNTS_QUOTA_EXCEEDED, probe stale cold accounts for a newly upgraded Pro
@@ -2018,7 +2022,7 @@ export class GeminiEngine {
             mode,
             model: options.model,
             allowParallel,
-            busyAccounts: this.guard.getBusyAccounts(),
+            busyAccounts: new Set([...this.guard.getBusyAccounts(), ...this.chromeManager.getLockedAccounts()]),
           });
         } else {
           throw err;
@@ -2455,7 +2459,7 @@ export class GeminiEngine {
         mode: "deep_research",
         model: options.model,
         allowParallel,
-        busyAccounts: this.guard.getBusyAccounts(),
+        busyAccounts: new Set([...this.guard.getBusyAccounts(), ...this.chromeManager.getLockedAccounts()]),
       });
     } catch (err) {
       if (
@@ -2469,7 +2473,7 @@ export class GeminiEngine {
             mode: "deep_research",
             model: options.model,
             allowParallel,
-            busyAccounts: this.guard.getBusyAccounts(),
+            busyAccounts: new Set([...this.guard.getBusyAccounts(), ...this.chromeManager.getLockedAccounts()]),
           });
         } else {
           throw err;

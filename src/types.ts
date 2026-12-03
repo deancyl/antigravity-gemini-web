@@ -36,7 +36,11 @@ export interface TokenSaveAutoPlan {
   reason: string;
   currentContextTokens?: number;
   cacheZone: TokenSaveCacheZone;
-  cacheAction: "direct" | "prefer_speed_and_compact_after" | "compact_or_mk1_before_heavy";
+  cacheAction:
+    | "direct"
+    | "prefer_speed_and_compact_after"
+    | "compact_or_mk1_before_heavy"
+    | "spawn_fresh_subagent_with_mk1";
   isGitRepo: boolean;
   gitChangedLines?: number;
   mediaFileCount?: number;
@@ -321,6 +325,9 @@ export interface SavedTokenSaveMeta {
   maxSummaryChars?: number;
   workspaceRoot?: string;
   bundledFileLineCounts?: Record<string, number>;
+  offloadedInputTokensEst?: number;
+  bundledBytes?: number;
+  bundledFileCount?: number;
 }
 
 export interface TokenSaveHeading {
