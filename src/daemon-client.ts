@@ -161,17 +161,55 @@ export class DaemonClient {
     return (await resp.json()) as Record<string, unknown>;
   }
 
-  async shutdownIfRunning(): Promise<{ stopped: boolean; pid?: number; port?: number }> {
+  async shutdownIfRunning(options?: {
+    force?: boolean;
+    drain?: boolean;
+    drainTimeoutMs?: number;
+  }): Promise<{
+    stopped: boolean;
+    refused?: boolean;
+    drained?: boolean;
+    pid?: number;
+    port?: number;
+    error?: Record<string, unknown>;
+  }> {
     const info = await this.getRunningDaemon();
     if (!info) return { stopped: false };
     try {
-      await fetch(`http://${info.host}:${info.port}/api/shutdown`, {
+      const resp = await fetch(`http://${info.host}:${info.port}/api/shutdown`, {
         method: "POST",
-        headers: { "x-bridge-token": info.token },
+        headers: {
+          "Content-Type": "application/json",
+          "x-bridge-token": info.token,
+        },
+        body: JSON.stringify({
+          force: options?.force === true,
+          drain: options?.drain === true,
+          ...(options?.drainTimeoutMs ? { drainTimeoutMs: options.drainTimeoutMs } : {}),
+        }),
       });
+      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.status === 409 || data.ok === false) {
+        return {
+          stopped: false,
+          refused: true,
+          pid: info.pid,
+          port: info.port,
+          error: (data.error as Record<string, unknown> | undefined) ?? {
+            code: "ACTIVE_TASKS_RUNNING",
+            message: "守护进程存在活跃任务，拒绝直接停机",
+          },
+        };
+      }
+      return {
+        stopped: true,
+        ...(data.drained === true ? { drained: true } : {}),
+        pid: info.pid,
+        port: info.port,
+      };
     } catch {
-      // daemon may close socket immediately
+      // daemon may close socket immediately after sending 200
+      return { stopped: true, pid: info.pid, port: info.port };
     }
-    return { stopped: true, pid: info.pid, port: info.port };
   }
 }

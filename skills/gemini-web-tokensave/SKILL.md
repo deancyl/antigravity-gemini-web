@@ -132,10 +132,10 @@ and NEVER let AGY re-type hundreds of lines of generated code via `write_file`:
   inspect plugin source code or hand-write `fetch` scripts. Immediately use the official CLI
   fallback with direct flags (no temp JSON needed for single-line goals; `<payload.json>` still supported for multi-line prompts):
   - **Zero-search CLI shim**: Always invoke `node "<plugin_root>/cli.mjs"` directly (`<plugin_root>` is 2 directories above this `SKILL.md`, e.g., `../../cli.mjs`) — NEVER waste turns searching for `dist/src/cli.js` or reading `mcp_config.json`.
-  - `node "<plugin_root>/cli.mjs" tokensave-run --task-type <type> --context-path "<path>" --output "<report.md>" --goal '<goal>'` (polls locally at 0 AGY tokens with `stderr` heartbeats every ~30s while keeping `stdout` pure JSON; set `NotificationTimeoutSeconds: 330` for heavy `Task + ZIP` jobs and **never** add manual `schedule`, `cli.mjs status`, or repeated `tokensave-status` turns while heartbeats are advancing)
+  - `node "<plugin_root>/cli.mjs" tokensave-run --task-type <type> --context-path "<path>" --output "<report.md>" --goal '<goal>'` (polls locally at 0 AGY tokens with live `stderr` phase/chars heartbeats every ~30s while keeping `stdout` pure JSON; set `NotificationTimeoutSeconds: 600` for heavy `Task + ZIP` jobs and **never** add manual `schedule`, `cli.mjs status`, or repeated `tokensave-status` turns while heartbeats are advancing)
   - `node "<plugin_root>/cli.mjs" tokensave-apply --task-id "<id>" --workspace-root "<repo>" --dry-run` (or `--apply --verify-cmd "<cmd>"`)
   - `node "<plugin_root>/cli.mjs" tokensave-section --task-id "<id>" --heading "<kw>"`
-  - `node "<plugin_root>/cli.mjs" tokensave-status <taskId>`
-- **Fail fast on transport/upload errors**: If a run returns `TIMEOUT` or `SELECTOR_FAILED`,
-  retry at most **once**; if it still fails, stop offloading and report clearly instead of
-  looping and burning AGY cache-read tokens.
+  - `node "<plugin_root>/cli.mjs" tokensave-status --task-id "<id>" [--wait]` (supports positional `<taskId>` or `--task-id`; `--wait` re-attaches to live heartbeats)
+  - `node "<plugin_root>/cli.mjs" tokensave-harvest --task-id "<id>"` (or `--conversation-id "<conv_id>"`): zero-quota recovery when a long web task timed out *after* navigating to `/app/<id>` — opens that conversation and harvests the completed report without burning another `4 Neon` turn
+  - `node "<plugin_root>/cli.mjs" stop [--drain|--force]` (blocks by default with HTTP 409 when another session has active tasks; use `--drain` for graceful exit)
+- **Fail fast & zero-waste recovery**: If a run returns `TIMEOUT` with a `recoverableConversationUrl` / `conversationId`, run `tokensave-harvest --task-id "<id>"` **first** before ever retrying a new prompt! Only retry at most **once** if no conversation was created; otherwise stop offloading and report clearly instead of looping and burning AGY cache-read tokens.

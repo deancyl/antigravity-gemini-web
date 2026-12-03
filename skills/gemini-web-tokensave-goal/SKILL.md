@@ -34,11 +34,11 @@ Send the relevant minimal context (default `pack_zip: "auto"` preserves director
 ```powershell
 node "<plugin_root>/cli.mjs" tokensave-run --task-type code --extract-files --goal-round <k> --exit-criteria '<criterion>' --context-path "<path>" [--conversation-id "<conv_id>"] --output "<round_k_report.md>" --goal '<prompt>'
 ```
-*(Set `NotificationTimeoutSeconds: 330` for heavy `Task + ZIP` jobs; do NOT poll manually while `stderr` heartbeats advance.)*
+*(Set `NotificationTimeoutSeconds: 600` for heavy `Task + ZIP` jobs; live `stderr` heartbeats report `phase=thinking|streaming chars=...`. Do NOT poll manually while heartbeats advance. If a rare `TIMEOUT` occurs after `/app/<id>` was created, run `cli.mjs tokensave-harvest --task-id "<id>"` first for 0-quota recovery before retrying.)*
 
 ### Step 2: Local Critical Review (NEVER Blindly Trust Cloud Output)
-Inspect ONLY the compact digest (`audit`, `stagedFiles`, `summary`) and run `tokensave-apply --dry-run` (or read targeted sections via `tokensave-section`):
-- Verify referenced filenames, symbols, and contracts truly exist locally (zero hallucination).
+Inspect ONLY the compact digest (`audit`, `citationAudit`, `stagedFiles`, `summary`) and run `tokensave-apply --dry-run` (or read targeted sections via `tokensave-section`):
+- Check `citationAudit.suspects` first (0-token mechanical line/file validator flags out-of-range line numbers or missing paths automatically), and spot-check key P0 claims locally (zero hallucination).
 - Verify changes stay strictly scoped to the immutable goal (zero drift).
 - **Cloud-Requested Evidence (`need_files`)**: If Gemini Web reports insufficient evidence and emits a ```` ```need_files ```` list, do NOT guess-edit — gather those exact files or run a read-only probe, record an `evidence` round (`--kind evidence`, does not consume stagnation count), and feed them back to the same `conversationId`.
 

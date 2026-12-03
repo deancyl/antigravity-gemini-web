@@ -16,12 +16,18 @@ import {
 } from "../src/account-router.js";
 import { detectBrowserExecutable } from "../src/browser-finder.js";
 import {
+  evaluateShutdownGuard,
   normalizeTokenSaveApplyBody,
   normalizeTokenSaveRunBody,
   startDaemon,
 } from "../src/daemon.js";
 import { ExecutionGuard } from "../src/execution-guard.js";
-import { buildConversationUrl, extractConversationIdFromUrl } from "../src/gemini-engine.js";
+import {
+  buildConversationUrl,
+  evaluateLivenessTimeout,
+  extractConversationIdFromUrl,
+  isTransientCodeSnippetDownloadName,
+} from "../src/gemini-engine.js";
 import { findAvailablePort } from "../src/port-utils.js";
 import {
   assertInsideBaseDir,
@@ -37,12 +43,14 @@ import {
   applyPatchHunksToContent,
   applyStagedFiles,
   assertSafeVerifyCommand,
+  auditReportCitations,
   auditStagedFiles,
   buildGitDiffBundle,
   buildTokenSavePrompt,
   buildTranscriptHandoff,
   buildZipBuffer,
   compactTokenSaveDigestForOutput,
+  computeTokenSaveTimeoutBudget,
   extractFencedPatchBlocks,
   extractMarkdownSection,
   extractSafeZipToStage,
@@ -2639,5 +2647,277 @@ test("tokensave-mk1: buildTranscriptHandoff writes immutable goalAnchor and rule
     assert.ok(md.includes("排除地形高度表越界"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("engine & tokensave: dual-clock liveness timeout and dynamic workload timeout budgets", () => {
+  // Actively progressing task at 320s (idle 10s) must continue under 600s ceiling
+  assert.equal(
+    evaluateLivenessTimeout({
+      elapsedMs: 320_000,
+      idleMs: 10_000,
+      timeoutMs: 600_000,
+      idleTimeoutMs: 180_000,
+      hasObservedStart: true,
+    }),
+    "continue",
+  );
+  // Stalled task with 185s of zero progress fails fast as idle_stalled
+  assert.equal(
+    evaluateLivenessTimeout({
+      elapsedMs: 250_000,
+      idleMs: 185_000,
+      timeoutMs: 600_000,
+      idleTimeoutMs: 180_000,
+      hasObservedStart: true,
+    }),
+    "idle_stalled",
+  );
+  // Crossing hard ceiling returns hard_timeout
+  assert.equal(
+    evaluateLivenessTimeout({
+      elapsedMs: 600_000,
+      idleMs: 2_000,
+      timeoutMs: 600_000,
+      idleTimeoutMs: 180_000,
+      hasObservedStart: true,
+    }),
+    "hard_timeout",
+  );
+
+  // Dynamic budgets scale by mode & heavy ZIP workload
+  assert.deepEqual(computeTokenSaveTimeoutBudget({ mode: "chat" }), {
+    timeoutMs: 360_000,
+    idleTimeoutMs: 150_000,
+  });
+  assert.deepEqual(computeTokenSaveTimeoutBudget({ mode: "task", hasZip: true, bundleBytes: 90_000, bundleFileCount: 12 }), {
+    timeoutMs: 600_000,
+    idleTimeoutMs: 180_000,
+  });
+  assert.deepEqual(computeTokenSaveTimeoutBudget({ mode: "task", hasZip: true, bundleBytes: 300_000, bundleFileCount: 35 }), {
+    timeoutMs: 720_000,
+    idleTimeoutMs: 210_000,
+  });
+  assert.deepEqual(computeTokenSaveTimeoutBudget({ mode: "deep_research" }), {
+    timeoutMs: 900_000,
+    idleTimeoutMs: 240_000,
+  });
+});
+
+test("engine & tokensave: transient gemini-code-* downloads filtered at source and digest", () => {
+  assert.equal(isTransientCodeSnippetDownloadName("gemini-code-1796266927222.txt"), true);
+  assert.equal(isTransientCodeSnippetDownloadName("gemini-code-12345.js"), true);
+  assert.equal(isTransientCodeSnippetDownloadName("architecture_guide.md"), false);
+  assert.equal(isTransientCodeSnippetDownloadName("patched-repo.zip"), false);
+
+  const root = createTempToolRoot();
+  try {
+    const paths = buildPaths(root);
+    const fakeCodeFile = path.join(root, "dl-01-gemini-code-1796266927222.txt");
+    const realDocFile = path.join(root, "dl-02-real_guide.md");
+    fs.writeFileSync(fakeCodeFile, "console.log(1);\n", "utf8");
+    fs.writeFileSync(realDocFile, "# Real Guide\n\nDetailed architecture.\n", "utf8");
+
+    const digest = materializeAndAuditOutput({
+      paths,
+      taskId: "ts-filter-docs",
+      goal: "Audit project",
+      taskType: "analyze",
+      requestedMode: "auto",
+      actualMode: "task",
+      askResult: {
+        accountId: "acc1",
+        conversationId: "conv-filter-1",
+        conversationUrl: "https://gemini.google.com/app/conv-filter-1",
+        mode: "task",
+        text: "## Executive Summary\n\nFull analysis body with enough text to pass length checks cleanly.\n",
+        markdownSource: "clipboard_hook",
+        media: [
+          { kind: "file", localPath: fakeCodeFile, originalName: "gemini-code-1796266927222.txt", sizeBytes: 16 },
+          { kind: "file", localPath: realDocFile, originalName: "real_guide.md", sizeBytes: 42 },
+        ],
+        durationMs: 2000,
+      },
+    });
+
+    assert.equal(digest.downloadedDocs?.length, 1);
+    assert.equal(digest.downloadedDocs?.[0]?.name, "real_guide.md");
+    const compact = compactTokenSaveDigestForOutput(digest);
+    const docs = compact.downloadedDocs as Array<{ name: string }>;
+    assert.equal(docs.length, 1);
+    assert.equal(docs[0].name, "real_guide.md");
+    const media = compact.media as Array<{ originalName?: string }>;
+    assert.equal(media.length, 1);
+    assert.equal(media[0].originalName, "real_guide.md");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tokensave: directory scan excludes low-signal noise, explicit file overrides, and oversized bundle warns", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-bundle-budget-"));
+  try {
+    const repo = path.join(tmp, "game");
+    fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "scenes"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "vendor"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "scripts", "main.gd"), "extends Node\nfunc _ready():\n\tpass\n", "utf8");
+    fs.writeFileSync(path.join(repo, "scenes", "world.tscn"), "[gd_scene format=3]\n", "utf8");
+    fs.writeFileSync(path.join(repo, "package-lock.json"), "{\"lockfileVersion\":3}\n", "utf8");
+    fs.writeFileSync(path.join(repo, "vendor", "lib.min.js"), "var a=1;\n", "utf8");
+
+    // Directory scan skips .tscn, package-lock.json, .min.js
+    const dirBundle = prepareContextUpload({
+      contextPaths: [repo],
+      outDir: path.join(tmp, "out1"),
+    });
+    assert.equal(dirBundle.bundledFiles.length, 1);
+    assert.ok(dirBundle.bundledFiles[0].path.endsWith("scripts/main.gd"));
+    assert.equal(dirBundle.lowSignalExcludedCount, 3);
+    assert.equal(dirBundle.oversizedWarning, undefined);
+
+    // Explicit file path STILL includes scenes/world.tscn
+    const explicitBundle = prepareContextUpload({
+      contextPaths: [path.join(repo, "scenes", "world.tscn")],
+      outDir: path.join(tmp, "out2"),
+    });
+    assert.equal(explicitBundle.bundledFiles.length, 1);
+    assert.equal(explicitBundle.bundledFiles[0].path, "world.tscn");
+
+    // >40 files triggers oversizedWarning
+    const bigDir = path.join(tmp, "big");
+    fs.mkdirSync(bigDir, { recursive: true });
+    for (let i = 0; i < 42; i += 1) {
+      fs.writeFileSync(path.join(bigDir, `mod_${i}.ts`), `export const n${i} = ${i};\n`, "utf8");
+    }
+    const bigBundle = prepareContextUpload({
+      contextPaths: [bigDir],
+      packZip: "auto",
+      taskType: "analyze",
+      outDir: path.join(tmp, "out3"),
+    });
+    assert.equal(bigBundle.bundledFiles.length, 42);
+    assert.ok(bigBundle.oversizedWarning && bigBundle.oversizedWarning.includes("42 个文件"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("tokensave: 0-token mechanical citation audit catches out-of-range lines and ignores code fences", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-cite-audit-"));
+  try {
+    const ws = path.join(tmp, "ws");
+    fs.mkdirSync(path.join(ws, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "scripts", "main.gd"), "line\n".repeat(120), "utf8");
+
+    const report = [
+      "## Findings",
+      "- Confirmed bug at `scripts/main.gd:45-60` and `main.gd:120`.",
+      "- Hallucinated range at `scripts/main.gd:950` (out of range).",
+      "- Missing file at `scripts/does_not_exist.gd:12`.",
+      "",
+      "```gdscript",
+      "# Inside fenced block should be ignored: scripts/main.gd:9999 and http://127.0.0.1:8080",
+      "```",
+    ].join("\n");
+
+    const audit = auditReportCitations(report, { "fc5/scripts/main.gd": 120 }, ws);
+    assert.equal(audit.checkedCount, 4);
+    assert.equal(audit.validCount, 2);
+    assert.equal(audit.suspectCount, 2);
+    assert.ok(audit.suspects.some((s) => s.file === "scripts/main.gd" && s.issue === "line_out_of_range" && s.actualLines === 120));
+    assert.ok(audit.suspects.some((s) => s.file === "scripts/does_not_exist.gd" && s.issue === "file_not_found"));
+    assert.ok(!audit.suspects.some((s) => s.line === 9999));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cli & daemon: unified --flag=val, tokensave-status --task-id/--wait, harvest args, heartbeat, and active-task shutdown guard", async () => {
+  const cliMod = await import("../src/cli.js");
+
+  assert.deepEqual(cliMod.expandEqFlags(["--task-id=ts-123", "--goal=a=b", "pos"]), [
+    "--task-id",
+    "ts-123",
+    "--goal",
+    "a=b",
+    "pos",
+  ]);
+
+  // tokensave-status accepts positional, --task-id, --task-id=, --wait
+  assert.deepEqual(cliMod.parseTokensaveStatusArgs(["ts-1"]), {
+    taskId: "ts-1",
+    wait: false,
+    quiet: false,
+    maxWaitSec: 780,
+  });
+  assert.deepEqual(cliMod.parseTokensaveStatusArgs(["--task-id", "ts-2", "--wait", "--max-wait-sec=600"]), {
+    taskId: "ts-2",
+    wait: true,
+    quiet: false,
+    maxWaitSec: 600,
+  });
+  assert.deepEqual(cliMod.parseTokensaveStatusArgs(["--task-id=ts-3", "--quiet"]), {
+    taskId: "ts-3",
+    wait: false,
+    quiet: true,
+    maxWaitSec: 780,
+  });
+
+  // tokensave-harvest parses task-id / conversation-id cleanly
+  const h1 = cliMod.parseTokensaveHarvestArgs(["--task-id=ts-999", "--output", "D:/out.md", "--extract-files"]);
+  assert.equal(h1.task_id, "ts-999");
+  assert.equal(h1.output_path, "D:/out.md");
+  assert.equal(h1.extract_files, true);
+  const h2 = cliMod.parseTokensaveHarvestArgs(["conv-sample-123", "--account=work_acc"]);
+  assert.equal(h2.conversation_id, "conv-sample-123");
+  assert.equal(h2.account, "work_acc");
+
+  // Heartbeat formatting includes phase, chars, and steps
+  const hb = cliMod.formatProgressHeartbeat("ts-98", "running", 212, {
+    phase: "streaming",
+    chars: 14200,
+    thinkingSteps: 5,
+  });
+  assert.equal(hb, "[tokensave] task=ts-98 status=running phase=streaming chars=14200 steps=5 elapsed=212s");
+
+  // Active-task shutdown guard unit checks
+  const runningTasks = {
+    "ts-live": {
+      id: "ts-live",
+      type: "tokensave" as const,
+      accountId: "work_acc",
+      status: "running" as const,
+      prompt: "audit",
+      mode: "task" as const,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+  };
+  assert.equal(evaluateShutdownGuard({ activeCount: 1, busyAccounts: ["work_acc"] }, runningTasks, {}).decision, "refuse");
+  assert.equal(evaluateShutdownGuard({ activeCount: 1, busyAccounts: ["work_acc"] }, runningTasks, { drain: true }).decision, "drain");
+  assert.equal(evaluateShutdownGuard({ activeCount: 1, busyAccounts: ["work_acc"] }, runningTasks, { force: true }).decision, "allow");
+  assert.equal(evaluateShutdownGuard({ activeCount: 0, busyAccounts: [] }, {}, {}).decision, "allow");
+
+  // Live daemon HTTP checks for /api/tokensave/harvest validation
+  const root = createTempToolRoot();
+  const running = await startDaemon(root);
+  try {
+    const missingTask = await fetch(`http://${running.host}:${running.port}/api/tokensave/harvest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bridge-token": running.token },
+      body: JSON.stringify({ taskId: "ts-nonexistent" }),
+    });
+    assert.equal(missingTask.status, 404);
+
+    const emptyReq = await fetch(`http://${running.host}:${running.port}/api/tokensave/harvest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bridge-token": running.token },
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyReq.status, 400);
+  } finally {
+    await running.stop();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

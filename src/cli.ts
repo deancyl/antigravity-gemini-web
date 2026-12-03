@@ -21,6 +21,158 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function expandEqFlags(rawArgs: string[]): string[] {
+  const out: string[] = [];
+  for (const tk of rawArgs) {
+    const m = tk.match(/^(--[a-z][a-z0-9-]*)=(.*)$/i);
+    if (m) {
+      out.push(m[1], m[2]);
+    } else {
+      out.push(tk);
+    }
+  }
+  return out;
+}
+
+export function formatProgressHeartbeat(
+  taskId: string,
+  status: string,
+  elapsedSec: number,
+  progress?: Record<string, unknown>,
+): string {
+  const parts = [`[tokensave] task=${taskId}`, `status=${status || "running"}`];
+  if (progress && typeof progress.phase === "string" && progress.phase) {
+    parts.push(`phase=${progress.phase}`);
+  }
+  if (progress && typeof progress.chars === "number" && progress.chars > 0) {
+    parts.push(`chars=${progress.chars}`);
+  }
+  if (progress && typeof progress.thinkingSteps === "number" && progress.thinkingSteps > 0) {
+    parts.push(`steps=${progress.thinkingSteps}`);
+  }
+  parts.push(`elapsed=${elapsedSec}s`);
+  return parts.join(" ");
+}
+
+export function parseTokensaveStatusArgs(rawArgs: string[]): {
+  taskId: string;
+  wait: boolean;
+  quiet: boolean;
+  maxWaitSec: number;
+} {
+  const args = expandEqFlags(rawArgs);
+  let taskId = "";
+  let wait = false;
+  let quiet = false;
+  let maxWaitSec = 780;
+  for (let i = 0; i < args.length; i += 1) {
+    const tk = args[i];
+    if (tk === "--task-id" || tk === "--id") {
+      const v = args[i + 1];
+      if (!v || v.startsWith("--")) {
+        throw new BridgeError("INVALID_INPUT", `参数 ${tk} 缺少任务 ID`);
+      }
+      taskId = v.trim();
+      i += 1;
+    } else if (tk === "--wait") {
+      wait = true;
+    } else if (tk === "--quiet") {
+      quiet = true;
+    } else if (tk === "--max-wait-sec") {
+      const v = args[i + 1];
+      if (!v || !/^\d+$/.test(v.trim())) {
+        throw new BridgeError("INVALID_INPUT", `参数 --max-wait-sec 必须为正整数，收到: ${v ?? ""}`);
+      }
+      maxWaitSec = Math.max(10, Number.parseInt(v.trim(), 10));
+      i += 1;
+    } else if (!tk.startsWith("--") && !taskId) {
+      taskId = tk.trim();
+    } else {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `tokensave-status 不支持的参数: ${tk}。用法: tokensave-status <taskId>|--task-id <id> [--wait] [--quiet] [--max-wait-sec 780]`,
+      );
+    }
+  }
+  if (!taskId) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      "用法: node cli.mjs tokensave-status <taskId> 或 --task-id <id> [--wait] [--quiet]",
+    );
+  }
+  return { taskId, wait, quiet, maxWaitSec };
+}
+
+export function parseTokensaveHarvestArgs(rawArgs: string[]): Record<string, unknown> {
+  const args = expandEqFlags(rawArgs);
+  const out: Record<string, unknown> = {};
+  const readVal = (flag: string, idx: number): string => {
+    const val = args[idx + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new BridgeError("INVALID_INPUT", `参数 ${flag} 缺少参数值`);
+    }
+    return val;
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const tk = args[i];
+    if (tk === "--task-id") {
+      out.task_id = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--conversation-id" || tk === "--conversation-url") {
+      out.conversation_id = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--account") {
+      out.account = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--mode") {
+      out.mode = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--goal") {
+      out.goal = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--task-type") {
+      out.task_type = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--output" || tk === "--output-path") {
+      out.output_path = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--output-format") {
+      out.output_format = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--workspace" || tk === "--workspace-root") {
+      out.workspace_root = readVal(tk, i);
+      i += 1;
+    } else if (tk === "--extract-files") {
+      out.extract_files = true;
+    } else if (tk === "--timeout-sec") {
+      const raw = readVal(tk, i);
+      if (!/^\d+$/.test(raw.trim())) {
+        throw new BridgeError("INVALID_INPUT", `参数 --timeout-sec 必须为正整数，收到: ${raw}`);
+      }
+      out.timeout_ms = Number.parseInt(raw.trim(), 10) * 1000;
+      i += 1;
+    } else if (!tk.startsWith("--") && !out.task_id && !out.conversation_id) {
+      if (tk.startsWith("ts-") || tk.startsWith("harvest-")) {
+        out.task_id = tk;
+      } else {
+        out.conversation_id = tk;
+      }
+    } else {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `tokensave-harvest 不支持的参数: ${tk}。用法: tokensave-harvest --task-id <id> | --conversation-id <id> [--output <path>] [--extract-files]`,
+      );
+    }
+  }
+  if (!out.task_id && !out.conversation_id) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      "用法: node cli.mjs tokensave-harvest --task-id <id> 或 --conversation-id <id> [--account <acc>] [--output <path>]",
+    );
+  }
+  return out;
+}
+
 export function readJsonPayloadFile(filePath: string): Record<string, unknown> {
   const resolved = path.resolve(filePath);
   if (!fs.existsSync(resolved)) {
@@ -41,7 +193,8 @@ export function readJsonPayloadFile(filePath: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-export function parseTokensaveRunArgs(args: string[]): Record<string, unknown> {
+export function parseTokensaveRunArgs(rawArgs: string[]): Record<string, unknown> {
+  const args = expandEqFlags(rawArgs);
   if (args.length === 0) {
     throw new BridgeError(
       "INVALID_INPUT",
@@ -164,6 +317,19 @@ export function parseTokensaveRunArgs(args: string[]): Record<string, unknown> {
         overrides.wait_ms = parseIntVal(token, readVal(token, i));
         i += 1;
         break;
+      case "--timeout-sec":
+        overrides.timeout_ms = parseIntVal(token, readVal(token, i)) * 1000;
+        i += 1;
+        break;
+      case "--max-wait-sec":
+        overrides.max_wait_sec = parseIntVal(token, readVal(token, i));
+        i += 1;
+        break;
+      case "--workspace":
+      case "--workspace-root":
+        overrides.workspace_root = readVal(token, i);
+        i += 1;
+        break;
       case "--max-summary-chars":
         overrides.max_summary_chars = parseIntVal(token, readVal(token, i));
         i += 1;
@@ -268,7 +434,8 @@ export function parseTokensaveRunArgs(args: string[]): Record<string, unknown> {
   return merged;
 }
 
-export function parseTokensaveApplyArgs(args: string[]): Record<string, unknown> {
+export function parseTokensaveApplyArgs(rawArgs: string[]): Record<string, unknown> {
+  const args = expandEqFlags(rawArgs);
   if (args.length === 0) {
     throw new BridgeError(
       "INVALID_INPUT",
@@ -369,7 +536,7 @@ export function parseTokensaveApplyArgs(args: string[]): Record<string, unknown>
   return merged;
 }
 
-export function parseTokensaveHandoffArgs(args: string[]): {
+export function parseTokensaveHandoffArgs(rawArgs: string[]): {
   conversationId: string;
   repoRoot?: string;
   outputPath?: string;
@@ -378,6 +545,7 @@ export function parseTokensaveHandoffArgs(args: string[]): {
   goalAnchor?: string;
   ruledOut?: string[];
 } {
+  const args = expandEqFlags(rawArgs);
   if (args.length === 0) {
     throw new BridgeError(
       "INVALID_INPUT",
@@ -486,7 +654,7 @@ function loadProjectSessions(sessionsPath: string): Record<string, { conversatio
 }
 
 export async function main(): Promise<void> {
-  const restArgs = process.argv.slice(2);
+  const restArgs = expandEqFlags(process.argv.slice(2));
   const [command = "doctor", arg1, arg2] = restArgs;
   const client = new DaemonClient();
 
@@ -589,17 +757,29 @@ export async function main(): Promise<void> {
     );
 
     // Zero-AGY-Token local polling: if synchronous CLI call gets 202 running/queued, wait locally until terminal state
+    if (!quiet && typeof res.oversizedWarning === "string" && res.oversizedWarning) {
+      process.stderr.write(`[tokensave] warn: ${res.oversizedWarning}\n`);
+    }
+    const rawMaxWaitSec =
+      typeof body.max_wait_sec === "number"
+        ? body.max_wait_sec
+        : typeof body.maxWaitSec === "number"
+          ? body.maxWaitSec
+          : 780;
+    const totalPollBudgetMs = Math.max(waitMs + 480_000, Math.max(60, rawMaxWaitSec) * 1000);
     if (
       body.async !== true &&
       (res.status === "running" || res.status === "queued") &&
       typeof res.taskId === "string"
     ) {
       const taskId = res.taskId;
-      const pollDeadline = Date.now() + 240_000;
+      const pollDeadline = startedAtMs + totalPollBudgetMs;
       let lastHeartbeatAt = 0;
       if (!quiet) {
         const elapsed = Math.round((Date.now() - startedAtMs) / 1000);
-        process.stderr.write(`[tokensave] task=${taskId} status=${res.status} elapsed=${elapsed}s\n`);
+        process.stderr.write(
+          `${formatProgressHeartbeat(taskId, String(res.status), elapsed, res.progress as Record<string, unknown> | undefined)}\n`,
+        );
         lastHeartbeatAt = Date.now();
       }
       while (Date.now() < pollDeadline) {
@@ -626,13 +806,17 @@ export async function main(): Promise<void> {
             ok: false,
             status: st,
             taskId,
+            ...(typeof task?.conversationId === "string" ? { conversationId: task.conversationId } : {}),
+            ...(typeof task?.conversationUrl === "string" ? { conversationUrl: task.conversationUrl } : {}),
             error: task?.error ?? { code: "INTERNAL_ERROR", message: "TokenSave 任务执行失败" },
           };
           break;
         }
         if (!quiet && Date.now() - lastHeartbeatAt >= 30_000) {
           const elapsed = Math.round((Date.now() - startedAtMs) / 1000);
-          process.stderr.write(`[tokensave] task=${taskId} status=${st || "running"} elapsed=${elapsed}s\n`);
+          process.stderr.write(
+            `${formatProgressHeartbeat(taskId, st || "running", elapsed, task?.progress as Record<string, unknown> | undefined)}\n`,
+          );
           lastHeartbeatAt = Date.now();
         }
       }
@@ -866,23 +1050,78 @@ export async function main(): Promise<void> {
   }
 
   if (command === "tokensave-status") {
-    if (!arg1) {
-      console.error("用法: node dist/src/cli.js tokensave-status <taskId>");
-      process.exit(1);
+    const opts = parseTokensaveStatusArgs(restArgs.slice(1));
+    const startedAtMs = Date.now();
+    let res = await client.request<Record<string, unknown>>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(opts.taskId)}?compact=true`,
+      undefined,
+      30_000,
+    );
+    if (opts.wait && res.ok !== false) {
+      const deadline = startedAtMs + opts.maxWaitSec * 1000;
+      let lastHeartbeatAt = 0;
+      while (Date.now() < deadline) {
+        const task = res.task as Record<string, unknown> | undefined;
+        const st = typeof task?.status === "string" ? task.status : "";
+        if (st !== "running" && st !== "queued") break;
+        if (!opts.quiet && (lastHeartbeatAt === 0 || Date.now() - lastHeartbeatAt >= 30_000)) {
+          const elapsed = Math.round((Date.now() - startedAtMs) / 1000);
+          process.stderr.write(
+            `${formatProgressHeartbeat(opts.taskId, st, elapsed, task?.progress as Record<string, unknown> | undefined)}\n`,
+          );
+          lastHeartbeatAt = Date.now();
+        }
+        await sleep(8_000);
+        res = await client.request<Record<string, unknown>>(
+          "GET",
+          `/api/tasks/${encodeURIComponent(opts.taskId)}?compact=true`,
+          undefined,
+          30_000,
+        );
+        if (res.ok === false) break;
+      }
     }
-    const res = await client.request("GET", `/api/tasks/${encodeURIComponent(arg1)}?compact=true`, undefined, 30_000);
     console.log(JSON.stringify(res, null, 2));
+    const finalTask = res.task as Record<string, unknown> | undefined;
+    const finalStatus = typeof finalTask?.status === "string" ? finalTask.status : "";
+    if (res.ok === false || finalStatus === "failed" || finalStatus === "need_auth") {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === "tokensave-harvest") {
+    const body = parseTokensaveHarvestArgs(restArgs.slice(1));
+    const timeoutMs =
+      typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms) ? body.timeout_ms : 480_000;
+    const res = await client.request<Record<string, unknown>>(
+      "POST",
+      "/api/tokensave/harvest",
+      body,
+      timeoutMs + 60_000,
+    );
+    console.log(JSON.stringify(res, null, 2));
+    if (res.ok === false) {
+      process.exitCode = 1;
+    }
     return;
   }
 
   if (command === "stop") {
-    const res = await client.shutdownIfRunning();
-    console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+    const stopArgs = restArgs.slice(1);
+    const force = stopArgs.includes("--force");
+    const drain = stopArgs.includes("--drain");
+    const res = await client.shutdownIfRunning({ force, drain });
+    console.log(JSON.stringify({ ok: !res.refused, ...res }, null, 2));
+    if (res.refused) {
+      process.exitCode = 1;
+    }
     return;
   }
 
   console.error(
-    "用法: node dist/src/cli.js <doctor|status|accounts|refresh [stale|all|account]|login [account] [label]|capabilities [account]|tokensave-run <json|--goal ...>|tokensave-apply <json|--task-id ...>|tokensave-handoff --conversation-id <id>|tokensave-status <taskId>|stop>",
+    "用法: node dist/src/cli.js <doctor|status|accounts|refresh [stale|all|account]|login [account] [label]|capabilities [account]|tokensave-run <json|--goal ...>|tokensave-apply <json|--task-id ...>|tokensave-handoff --conversation-id <id>|tokensave-status <taskId>|--task-id <id> [--wait]|tokensave-harvest --task-id <id>|--conversation-id <id>|tokensave-section|tokensave-classify|tokensave-goal|stop [--drain|--force]>",
   );
   process.exit(1);
 }

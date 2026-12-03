@@ -106,6 +106,7 @@ export type BridgeErrorCode =
   | "RATE_LIMITED"
   | "CIRCUIT_BREAKER_OPEN"
   | "PROFILE_LOCKED_BY_LOGIN_WINDOW"
+  | "ACTIVE_TASKS_RUNNING"
   | "BROWSER_NOT_FOUND"
   | "MODEL_NOT_FOUND"
   | "MODE_NOT_FOUND"
@@ -270,13 +271,54 @@ export interface TokenSaveBundleReport {
   uploadFiles: string[];
   bundleFilePath?: string;
   format?: "markdown" | "zip";
-  bundledFiles: Array<{ path: string; bytes: number; lines: number; truncated?: boolean }>;
+  bundledFiles: Array<{ path: string; bytes: number; lines: number; truncated?: boolean; resolvedPath?: string }>;
   directFiles: Array<{ path: string; bytes: number }>;
   skippedFiles: Array<{ path: string; reason: string }>;
   dedupSkippedCount?: number;
+  lowSignalExcludedCount?: number;
+  oversizedWarning?: string;
   fileHashes?: Record<string, string>;
   totalInputBytes: number;
   estimatedInputTokensOffloaded: number;
+}
+
+export interface TokenSaveCitationCheck {
+  citation: string;
+  file: string;
+  line: number;
+  endLine?: number;
+  issue: "file_not_found" | "line_out_of_range";
+  actualLines?: number;
+}
+
+export interface TokenSaveCitationAudit {
+  checkedCount: number;
+  validCount: number;
+  suspectCount: number;
+  suspects: TokenSaveCitationCheck[];
+}
+
+export interface TaskProgress {
+  phase: "submitting" | "thinking" | "streaming" | "downloading" | "finalizing";
+  chars: number;
+  thinkingSteps?: number;
+  conversationId?: string;
+  conversationUrl?: string;
+  updatedAt: string;
+}
+
+export interface SavedTokenSaveMeta {
+  goal: string;
+  taskType: TokenSaveTaskType;
+  requestedMode: TokenSaveModePreference;
+  actualMode: InteractionMode;
+  routeReason?: string;
+  outputPath?: string;
+  outputFormat?: TokenSaveOutputFormat;
+  extractFiles?: boolean;
+  maxSummaryChars?: number;
+  workspaceRoot?: string;
+  bundledFileLineCounts?: Record<string, number>;
 }
 
 export interface TokenSaveHeading {
@@ -359,6 +401,8 @@ export interface TokenSaveDigest {
     bundleFilePath?: string;
     format?: "markdown" | "zip";
     dedupSkippedCount?: number;
+    lowSignalExcludedCount?: number;
+    oversizedWarning?: string;
   };
   jsonReportPath?: string;
   jsonTopLevelKeys?: string[];
@@ -370,6 +414,7 @@ export interface TokenSaveDigest {
   handoffMeta?: TokenSaveHandoffMeta;
   media: MediaAsset[];
   audit: TokenSaveAuditResult;
+  citationAudit?: TokenSaveCitationAudit;
   tokenLedger: TokenSaveLedger;
   quotaWarning?: string;
   failoverHistory?: Array<{ fromAccount: string; toAccount: string; reason: string }>;
@@ -417,6 +462,8 @@ export interface TaskRecord {
   files?: string[];
   conversationId?: string;
   conversationUrl?: string;
+  progress?: TaskProgress;
+  savedTokenSaveMeta?: SavedTokenSaveMeta;
   researchPlan?: string;
   result?: AskResult;
   tokenSave?: TokenSaveDigest;
@@ -485,5 +532,7 @@ export interface AskOptions {
   conversationId?: string;
   allowParallel?: boolean;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   taskId?: string;
+  onProgress?: (progress: TaskProgress) => void;
 }

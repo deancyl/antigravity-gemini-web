@@ -25,6 +25,8 @@ import {
   TokenSaveAuditIssue,
   TokenSaveAuditResult,
   TokenSaveBundleReport,
+  TokenSaveCitationAudit,
+  TokenSaveCitationCheck,
   TokenSaveDiffEntry,
   TokenSaveDigest,
   TokenSaveGitDiffMeta,
@@ -39,6 +41,205 @@ import {
   TokenSaveStagedFile,
   TokenSaveTaskType,
 } from "./types.js";
+
+const DIR_SCAN_LOW_SIGNAL_EXTS = new Set([
+  ".tscn",
+  ".tres",
+  ".import",
+  ".lock",
+  ".map",
+]);
+
+const DIR_SCAN_LOW_SIGNAL_NAMES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "cargo.lock",
+  "poetry.lock",
+  "composer.lock",
+  "gemfile.lock",
+]);
+
+function isLowSignalDirScanFile(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  if (DIR_SCAN_LOW_SIGNAL_NAMES.has(base)) return true;
+  if (base.endsWith(".min.js") || base.endsWith(".min.css")) return true;
+  const ext = path.extname(base);
+  return DIR_SCAN_LOW_SIGNAL_EXTS.has(ext);
+}
+
+/**
+ * Dynamically size hard ceiling and idle-stall watchdog by mode and bundle workload.
+ */
+export function computeTokenSaveTimeoutBudget(options: {
+  mode: InteractionMode;
+  hasZip?: boolean;
+  bundleBytes?: number;
+  bundleFileCount?: number;
+  explicitTimeoutMs?: number;
+}): { timeoutMs: number; idleTimeoutMs: number } {
+  if (typeof options.explicitTimeoutMs === "number" && Number.isFinite(options.explicitTimeoutMs)) {
+    const clamped = Math.max(30_000, Math.min(1_800_000, Math.floor(options.explicitTimeoutMs)));
+    return {
+      timeoutMs: clamped,
+      idleTimeoutMs: Math.min(clamped, 210_000),
+    };
+  }
+  if (options.mode === "deep_research") {
+    return { timeoutMs: 900_000, idleTimeoutMs: 240_000 };
+  }
+  if (options.mode === "task") {
+    const heavy =
+      Boolean(options.hasZip) &&
+      ((options.bundleBytes ?? 0) > 200 * 1024 || (options.bundleFileCount ?? 0) > 25);
+    return heavy
+      ? { timeoutMs: 720_000, idleTimeoutMs: 210_000 }
+      : { timeoutMs: 600_000, idleTimeoutMs: 180_000 };
+  }
+  if (options.mode === "video") {
+    return { timeoutMs: 600_000, idleTimeoutMs: 210_000 };
+  }
+  return { timeoutMs: 360_000, idleTimeoutMs: 150_000 };
+}
+
+/**
+ * Zero-AGY-Token mechanical verification of `file:line` / `file:start-end` citations against bundled/workspace line counts.
+ */
+export function auditReportCitations(
+  markdown: string,
+  fileLineMap: Record<string, number>,
+  workspaceRoot?: string,
+): TokenSaveCitationAudit {
+  // Strip fenced code blocks so code examples / URLs / ports are never parsed as prose citations
+  const lines = markdown.split(/\r?\n/);
+  const proseLines: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*(`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) proseLines.push(line);
+  }
+  const prose = proseLines.join("\n");
+
+  const normalizedEntries = Object.entries(fileLineMap).map(([p, count]) => ({
+    norm: p.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase(),
+    base: path.posix.basename(p.replace(/\\/g, "/")).toLowerCase(),
+    lines: count,
+  }));
+  const exactMap = new Map<string, number>();
+  const baseMaxMap = new Map<string, number>();
+  for (const entry of normalizedEntries) {
+    exactMap.set(entry.norm, entry.lines);
+    const prev = baseMaxMap.get(entry.base) ?? 0;
+    if (entry.lines > prev) baseMaxMap.set(entry.base, entry.lines);
+  }
+
+  const resolvedWs = workspaceRoot?.trim() ? path.resolve(workspaceRoot.trim()) : undefined;
+  const wsLineCache = new Map<string, number | null>();
+  const lookupFileLines = (rawFile: string): { found: boolean; lines?: number; checkedViaWorkspace?: boolean } => {
+    const norm = rawFile.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    if (exactMap.has(norm)) return { found: true, lines: exactMap.get(norm) };
+    // Suffix match (e.g. `scripts/main.gd` matching `fc5/scripts/main.gd`)
+    let bestSuffixLines: number | undefined;
+    for (const entry of normalizedEntries) {
+      if (entry.norm.endsWith(`/${norm}`) || norm.endsWith(`/${entry.norm}`)) {
+        bestSuffixLines = Math.max(bestSuffixLines ?? 0, entry.lines);
+      }
+    }
+    if (bestSuffixLines !== undefined) return { found: true, lines: bestSuffixLines };
+    if (!norm.includes("/") && baseMaxMap.has(norm)) {
+      return { found: true, lines: baseMaxMap.get(norm) };
+    }
+    if (resolvedWs && norm.includes("/")) {
+      if (wsLineCache.has(norm)) {
+        const cached = wsLineCache.get(norm);
+        return cached !== null && cached !== undefined
+          ? { found: true, lines: cached, checkedViaWorkspace: true }
+          : { found: false, checkedViaWorkspace: true };
+      }
+      try {
+        const candidate = assertInsideBaseDir(resolvedWs, path.resolve(resolvedWs, rawFile));
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          const text = readTextUtf8Sig(candidate);
+          const count = text.split(/\r?\n/).length;
+          wsLineCache.set(norm, count);
+          return { found: true, lines: count, checkedViaWorkspace: true };
+        }
+      } catch {
+        // outside workspace or unreadable
+      }
+      wsLineCache.set(norm, null);
+      return { found: false, checkedViaWorkspace: true };
+    }
+    return { found: false };
+  };
+
+  // Match backticked or standalone file:line(-endLine) citations with known source extensions
+  const citationRe = /(?<![a-zA-Z0-9_/:])([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]{1,8}):(\d{1,6})(?:\s*[-–~]\s*(\d{1,6}))?(?![a-zA-Z0-9_])/g;
+  const seen = new Set<string>();
+  const suspects: TokenSaveCitationCheck[] = [];
+  let checkedCount = 0;
+  let validCount = 0;
+
+  let m: RegExpExecArray | null;
+  while ((m = citationRe.exec(prose)) !== null) {
+    const rawFile = m[1].replace(/\\/g, "/");
+    const ext = path.posix.extname(rawFile).toLowerCase();
+    if (!TEXT_CODE_EXTS.has(ext)) continue;
+    const startLine = Number.parseInt(m[2], 10);
+    const endLine = m[3] ? Number.parseInt(m[3], 10) : undefined;
+    const key = `${rawFile.toLowerCase()}:${startLine}${endLine ? `-${endLine}` : ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const lookup = lookupFileLines(rawFile);
+    if (!lookup.found) {
+      if (lookup.checkedViaWorkspace) {
+        checkedCount += 1;
+        if (suspects.length < 15) {
+          suspects.push({
+            citation: m[0],
+            file: rawFile,
+            line: startLine,
+            ...(endLine !== undefined ? { endLine } : {}),
+            issue: "file_not_found",
+          });
+        }
+      }
+      continue;
+    }
+
+    checkedCount += 1;
+    const actualLines = lookup.lines ?? 0;
+    const outOfRange =
+      startLine < 1 ||
+      startLine > actualLines ||
+      (endLine !== undefined && (endLine < startLine || endLine > actualLines));
+    if (outOfRange) {
+      if (suspects.length < 15) {
+        suspects.push({
+          citation: m[0],
+          file: rawFile,
+          line: startLine,
+          ...(endLine !== undefined ? { endLine } : {}),
+          issue: "line_out_of_range",
+          actualLines,
+        });
+      }
+    } else {
+      validCount += 1;
+    }
+  }
+
+  return {
+    checkedCount,
+    validCount,
+    suspectCount: checkedCount - validCount,
+    suspects,
+  };
+}
 
 const EXCLUDED_DIRS = new Set([
   ".git",
@@ -1436,6 +1637,7 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
   const directFiles: TokenSaveBundleReport["directFiles"] = [];
   const directCandidates: Array<{ resolved: string; displayPath: string; bytes: number }> = [];
   const skippedFiles: TokenSaveBundleReport["skippedFiles"] = [];
+  let lowSignalExcludedCount = 0;
   const seenResolved = new Set<string>();
   const textCandidates: Array<{ resolved: string; displayPath: string }> = [];
 
@@ -1446,6 +1648,12 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
 
     if (matchesSimpleExclude(displayPath, excludeGlobs)) {
       skippedFiles.push({ path: displayPath, reason: "匹配 exclude_globs 排除规则" });
+      return;
+    }
+
+    if (fromDirScan && isLowSignalDirScanFile(resolved)) {
+      lowSignalExcludedCount += 1;
+      skippedFiles.push({ path: displayPath, reason: "目录扫描自动跳过低信号/锁/场景文件（显式指定单文件路径可强制纳入）" });
       return;
     }
 
@@ -1589,6 +1797,7 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
         path: item.displayPath,
         bytes: item.buf.length,
         lines: lines.length,
+        resolvedPath: item.resolved,
       });
       continue;
     }
@@ -1606,6 +1815,7 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
         path: item.displayPath,
         bytes: Buffer.byteLength(rawText, "utf8"),
         lines: lines.length,
+        resolvedPath: item.resolved,
       });
     } else {
       const remaining = maxBundleBytes - usedBytes - Buffer.byteLength(header, "utf8") - 128;
@@ -1620,6 +1830,7 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
           bytes: remaining,
           lines: sliced.split(/\r?\n/).length,
           truncated: true,
+          resolvedPath: item.resolved,
         });
       } else {
         skippedFiles.push({
@@ -1678,6 +1889,11 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     0,
   );
 
+  const oversizedWarning =
+    bundledFiles.length > 40 || totalInputBytes > 400 * 1024
+      ? `本次打包共 ${bundledFiles.length} 个文件（${Math.round(totalInputBytes / 1024)} KB），网页端深度分析预计耗时 4~8 分钟；若仅需定位特定模块，建议缩小 --context-path 至核心文件以提速。`
+      : undefined;
+
   return {
     uploadFiles,
     bundleFilePath,
@@ -1686,6 +1902,8 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     directFiles,
     skippedFiles,
     ...(dedupSkippedCount > 0 ? { dedupSkippedCount } : {}),
+    ...(lowSignalExcludedCount > 0 ? { lowSignalExcludedCount } : {}),
+    ...(oversizedWarning ? { oversizedWarning } : {}),
     ...(Object.keys(fileHashes).length > 0 ? { fileHashes } : {}),
     totalInputBytes,
     estimatedInputTokensOffloaded: bundleTextTokens + directTokens,
@@ -2388,6 +2606,8 @@ export function materializeAndAuditOutput(options: {
   outputFormat?: TokenSaveOutputFormat;
   extractFiles?: boolean;
   maxSummaryChars?: number;
+  workspaceRoot?: string;
+  bundledFileLineCounts?: Record<string, number>;
 }): TokenSaveDigest {
   const outDir = resolveOutputDir(options.paths, options.taskId);
   const fullParts: string[] = [];
@@ -2410,6 +2630,9 @@ export function materializeAndAuditOutput(options: {
   );
   for (const asset of fileMediaAssets) {
     const origName = asset.originalName || path.basename(asset.localPath);
+    if (TRANSIENT_GEMINI_CODE_SNIPPET_RE.test(origName)) {
+      continue;
+    }
     const ext = path.extname(origName).toLowerCase();
     if (ext === ".md" || ext === ".txt" || ext === ".pdf" || ext === ".docx") {
       downloadedDocs.push({ name: origName, localPath: asset.localPath, bytes: asset.sizeBytes });
@@ -2617,6 +2840,25 @@ export function materializeAndAuditOutput(options: {
     });
   }
 
+  // Zero-AGY-Token mechanical citation verification against bundled/workspace line counts
+  const fileLineMap: Record<string, number> = { ...(options.bundledFileLineCounts ?? {}) };
+  if (options.bundle) {
+    for (const bf of options.bundle.bundledFiles) {
+      fileLineMap[bf.path] = bf.lines;
+    }
+  }
+  const citationAudit =
+    Object.keys(fileLineMap).length > 0 || options.workspaceRoot
+      ? auditReportCitations(fullMarkdown, fileLineMap, options.workspaceRoot)
+      : undefined;
+  if (citationAudit && citationAudit.suspectCount > 0) {
+    reportIssues.push({
+      severity: "warn",
+      code: "CITATION_AUDIT_SUSPECT",
+      message: `机械引用核验发现 ${citationAudit.suspectCount}/${citationAudit.checkedCount} 处可疑文件或越界行号引用，建议复核 citationAudit.suspects。`,
+    });
+  }
+
   const audit = auditStagedFiles(stagedFiles, reportIssues);
 
   const offloadedInputTokensEst = options.bundle?.estimatedInputTokensOffloaded ?? 0;
@@ -2669,6 +2911,10 @@ export function materializeAndAuditOutput(options: {
             ...(options.bundle.bundleFilePath ? { bundleFilePath: options.bundle.bundleFilePath } : {}),
             ...(options.bundle.format ? { format: options.bundle.format } : {}),
             ...(options.bundle.dedupSkippedCount ? { dedupSkippedCount: options.bundle.dedupSkippedCount } : {}),
+            ...(options.bundle.lowSignalExcludedCount
+              ? { lowSignalExcludedCount: options.bundle.lowSignalExcludedCount }
+              : {}),
+            ...(options.bundle.oversizedWarning ? { oversizedWarning: options.bundle.oversizedWarning } : {}),
           },
         }
       : {}),
@@ -2682,6 +2928,7 @@ export function materializeAndAuditOutput(options: {
     ...(options.handoffMeta ? { handoffMeta: options.handoffMeta } : {}),
     media: options.askResult.media,
     audit,
+    ...(citationAudit && citationAudit.checkedCount > 0 ? { citationAudit } : {}),
     tokenLedger: {
       estimated: true,
       offloadedInputTokensEst,
@@ -3186,6 +3433,10 @@ export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record
       ...(digest.bundle.bundleFilePath ? { bundleFilePath: digest.bundle.bundleFilePath } : {}),
       ...(digest.bundle.format ? { format: digest.bundle.format } : {}),
       ...(digest.bundle.dedupSkippedCount ? { dedupSkippedCount: digest.bundle.dedupSkippedCount } : {}),
+      ...(digest.bundle.lowSignalExcludedCount
+        ? { lowSignalExcludedCount: digest.bundle.lowSignalExcludedCount }
+        : {}),
+      ...(digest.bundle.oversizedWarning ? { oversizedWarning: digest.bundle.oversizedWarning } : {}),
     };
   }
   if (digest.jsonReportPath) out.jsonReportPath = digest.jsonReportPath;
@@ -3195,7 +3446,8 @@ export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record
   if (digest.stagedDir) out.stagedDir = digest.stagedDir;
   if (digest.stagedFiles.length > 0) out.stagedFiles = digest.stagedFiles;
   if (digest.downloadedDocs && digest.downloadedDocs.length > 0) {
-    out.downloadedDocs = digest.downloadedDocs;
+    const visibleDocs = digest.downloadedDocs.filter((d) => !TRANSIENT_GEMINI_CODE_SNIPPET_RE.test(d.name));
+    if (visibleDocs.length > 0) out.downloadedDocs = visibleDocs;
   }
   if (digest.gitDiffMeta) out.gitDiffMeta = digest.gitDiffMeta;
   if (digest.handoffMeta) out.handoffMeta = digest.handoffMeta;
@@ -3206,6 +3458,16 @@ export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record
   if (visibleMedia.length > 0) out.media = visibleMedia;
   if (!digest.audit.passed || digest.audit.issues.length > 0 || digest.audit.checkedFiles > 0) {
     out.audit = digest.audit;
+  }
+  if (digest.citationAudit && digest.citationAudit.checkedCount > 0) {
+    out.citationAudit =
+      digest.citationAudit.suspectCount > 0
+        ? digest.citationAudit
+        : {
+            checkedCount: digest.citationAudit.checkedCount,
+            validCount: digest.citationAudit.validCount,
+            suspectCount: 0,
+          };
   }
 
   const cacheMissRisk = digest.durationMs >= 120_000;
@@ -3235,6 +3497,9 @@ export function formatCompactTaskRecord(task: TaskRecord): Record<string, unknow
     ...(task.model ? { model: task.model } : {}),
     ...(task.conversationId ? { conversationId: task.conversationId } : {}),
     ...(task.conversationUrl ? { conversationUrl: task.conversationUrl } : {}),
+    ...(task.progress && (task.status === "running" || task.status === "queued")
+      ? { progress: task.progress }
+      : {}),
     ...(task.tokenSave ? { tokenSave: compactTokenSaveDigestForOutput(task.tokenSave) } : {}),
     ...(task.result && !task.tokenSave
       ? {

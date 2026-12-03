@@ -10,7 +10,7 @@ import {
 } from "./account-router.js";
 import { ChromeManager } from "./chrome-manager.js";
 import { ExecutionGuard } from "./execution-guard.js";
-import { GeminiEngine } from "./gemini-engine.js";
+import { extractConversationIdFromUrl, GeminiEngine } from "./gemini-engine.js";
 import { findAvailablePort } from "./port-utils.js";
 import {
   appendLog,
@@ -36,6 +36,7 @@ import {
   buildTokenSavePrompt,
   buildTranscriptHandoff,
   compactTokenSaveDigestForOutput,
+  computeTokenSaveTimeoutBudget,
   extractMarkdownSection,
   formatCompactTaskRecord,
   materializeAndAuditOutput,
@@ -48,6 +49,7 @@ import {
   AskResult,
   BridgeError,
   InteractionMode,
+  TaskProgress,
   TaskRecord,
   ThinkingLevel,
   TokenSaveGitDiffMeta,
@@ -94,6 +96,7 @@ function sendJson(res: http.ServerResponse, statusCode: number, payload: unknown
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
+    Connection: "close",
   });
   res.end(body);
 }
@@ -105,9 +108,11 @@ function normalizeError(err: unknown): { status: number; body: Record<string, un
         ? 400
         : err.code === "NEED_AUTH" || err.code === "NEED_USER_ACTION"
           ? 401
-          : err.code === "TIMEOUT"
-            ? 504
-            : 500;
+          : err.code === "ACTIVE_TASKS_RUNNING"
+            ? 409
+            : err.code === "TIMEOUT"
+              ? 504
+              : 500;
     return { status, body: err.toJSON() };
   }
   const msg = err instanceof Error ? err.message : String(err);
@@ -165,6 +170,8 @@ export function normalizeTokenSaveRunBody(raw: Record<string, unknown>): Record<
     outputFormat: pickAlias(raw, "outputFormat", "output_format"),
     goalRound: pickAlias(raw, "goalRound", "goal_round"),
     exitCriteria: pickAlias(raw, "exitCriteria", "exit_criteria"),
+    timeoutMs: pickAlias(raw, "timeoutMs", "timeout_ms"),
+    workspaceRoot: pickAlias(raw, "workspaceRoot", "workspace_root"),
   };
 }
 
@@ -181,6 +188,38 @@ export function normalizeTokenSaveApplyBody(raw: Record<string, unknown>): Recor
     verifyCmd: pickAlias(raw, "verifyCmd", "verify_cmd"),
     rollbackOnVerifyFail: pickAlias(raw, "rollbackOnVerifyFail", "rollback_on_verify_fail"),
     autoFixRetries: pickAlias(raw, "autoFixRetries", "auto_fix_retries"),
+  };
+}
+
+export function evaluateShutdownGuard(
+  guardStatus: { activeCount: number; busyAccounts: string[] },
+  tasks: Record<string, TaskRecord>,
+  options: { force?: boolean; drain?: boolean },
+): {
+  decision: "allow" | "drain" | "refuse";
+  activeCount: number;
+  busyAccounts: string[];
+  activeTasks: Array<{ id: string; type: TaskRecord["type"]; accountId: string; mode: InteractionMode; progress?: TaskProgress }>;
+} {
+  const activeTasks = Object.values(tasks)
+    .filter((t) => t.status === "running" || t.status === "queued")
+    .map((t) => ({
+      id: t.id,
+      type: t.type,
+      accountId: t.accountId,
+      mode: t.mode,
+      ...(t.progress ? { progress: t.progress } : {}),
+    }));
+  const busy = guardStatus.activeCount > 0 || activeTasks.length > 0;
+  const activeCount = Math.max(guardStatus.activeCount, activeTasks.length);
+  if (!busy || options.force === true) {
+    return { decision: "allow", activeCount, busyAccounts: guardStatus.busyAccounts, activeTasks };
+  }
+  return {
+    decision: options.drain === true ? "drain" : "refuse",
+    activeCount,
+    busyAccounts: guardStatus.busyAccounts,
+    activeTasks,
   };
 }
 
@@ -262,7 +301,62 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
       }
 
       if (method === "POST" && pathname === "/api/shutdown") {
-        sendJson(res, 200, { ok: true, message: "shutting down" });
+        const rawBody = await readJsonBody(req);
+        const force = rawBody.force === true;
+        const drain = rawBody.drain === true;
+        const drainTimeoutMs =
+          typeof rawBody.drainTimeoutMs === "number" && Number.isFinite(rawBody.drainTimeoutMs)
+            ? Math.max(5_000, Math.min(900_000, rawBody.drainTimeoutMs))
+            : 600_000;
+
+        const checkShutdown = () =>
+          evaluateShutdownGuard(guard.getStatus(), store.getSnapshot().tasks, { force, drain });
+
+        let verdict = checkShutdown();
+        if (verdict.decision === "drain") {
+          const drainDeadline = Date.now() + drainTimeoutMs;
+          while (verdict.decision === "drain" && Date.now() < drainDeadline) {
+            await new Promise((r) => setTimeout(r, 1000));
+            verdict = checkShutdown();
+          }
+          if (verdict.decision !== "allow") {
+            sendJson(res, 409, {
+              ok: false,
+              error: {
+                code: "ACTIVE_TASKS_RUNNING",
+                message: `等待优雅排空超时（${Math.round(drainTimeoutMs / 1000)}s），仍有活跃任务运行中；如需立即停机请使用 --force。`,
+                details: {
+                  activeCount: verdict.activeCount,
+                  busyAccounts: verdict.busyAccounts,
+                  activeTasks: verdict.activeTasks,
+                },
+              },
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, drained: true, message: "all active tasks finished; shutting down" });
+          setTimeout(() => {
+            void shutdown();
+          }, 50);
+          return;
+        }
+        if (verdict.decision === "refuse") {
+          sendJson(res, 409, {
+            ok: false,
+            error: {
+              code: "ACTIVE_TASKS_RUNNING",
+              message: `当前有 ${verdict.activeCount} 个活跃任务正在运行，已拒绝直接停机以避免误杀。请使用 stop --drain 等待任务完成后优雅退出，或使用 stop --force 强制停机。`,
+              details: {
+                activeCount: verdict.activeCount,
+                busyAccounts: verdict.busyAccounts,
+                activeTasks: verdict.activeTasks,
+              },
+            },
+          });
+          return;
+        }
+
+        sendJson(res, 200, { ok: true, ...(force ? { forced: true } : {}), message: "shutting down" });
         setTimeout(() => {
           void shutdown();
         }, 50);
@@ -880,6 +974,18 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         }
 
         const now = new Date().toISOString();
+        const explicitTimeoutMs =
+          typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
+        const workspaceRootForAudit =
+          typeof body.workspaceRoot === "string" && body.workspaceRoot.trim()
+            ? body.workspaceRoot.trim()
+            : gitDiffRepo;
+        const bundledFileLineCounts: Record<string, number> = {};
+        if (bundle) {
+          for (const bf of bundle.bundledFiles) {
+            bundledFileLineCounts[bf.path] = bf.lines;
+          }
+        }
         const record: TaskRecord = {
           id: taskId,
           type: "tokensave",
@@ -890,6 +996,19 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           mode: routePlan.primaryMode,
           files: bundle?.uploadFiles,
           conversationId,
+          savedTokenSaveMeta: {
+            goal,
+            taskType,
+            requestedMode,
+            actualMode: routePlan.primaryMode,
+            routeReason: routePlan.reason,
+            ...(outputPath ? { outputPath } : {}),
+            ...(outputFormat ? { outputFormat } : {}),
+            ...(extractFiles ? { extractFiles } : {}),
+            ...(maxSummaryChars ? { maxSummaryChars } : {}),
+            ...(workspaceRootForAudit ? { workspaceRoot: workspaceRootForAudit } : {}),
+            ...(Object.keys(bundledFileLineCounts).length > 0 ? { bundledFileLineCounts } : {}),
+          },
           createdAt: now,
           updatedAt: now,
         };
@@ -908,6 +1027,28 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
 
           let actualMode: InteractionMode = routePlan.primaryMode;
           let modeFallback: { requested: InteractionMode; actual: InteractionMode; reason: string } | undefined;
+          let lastProgressPersistAt = 0;
+          let lastPersistedConvId = conversationId ?? "";
+
+          const handleProgress = (progress: TaskProgress): void => {
+            const nowMs = Date.now();
+            const convDiscovered = Boolean(progress.conversationId && progress.conversationId !== lastPersistedConvId);
+            if (!convDiscovered && nowMs - lastProgressPersistAt < 5000) return;
+            lastProgressPersistAt = nowMs;
+            if (progress.conversationId) lastPersistedConvId = progress.conversationId;
+            void store
+              .mutate((draft) => {
+                const t = draft.tasks[taskId];
+                if (!t || (t.status !== "running" && t.status !== "queued")) return;
+                t.progress = progress;
+                if (progress.conversationId) {
+                  t.conversationId = progress.conversationId;
+                  if (progress.conversationUrl) t.conversationUrl = progress.conversationUrl;
+                }
+                t.updatedAt = progress.updatedAt;
+              })
+              .catch(() => undefined);
+          };
 
           const runWithMode = async (
             m: InteractionMode,
@@ -936,6 +1077,13 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               }
               return dr.completedResult;
             }
+            const budget = computeTokenSaveTimeoutBudget({
+              mode: m,
+              hasZip: hasZipAttachment,
+              bundleBytes: bundle?.totalInputBytes ?? 0,
+              bundleFileCount: bundle?.bundledFiles.length ?? 0,
+              explicitTimeoutMs,
+            });
             return engine.ask({
               account: explicitAccount,
               prompt: wrappedPrompt,
@@ -946,7 +1094,9 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               conversationId,
               allowParallel,
               taskId,
-              timeoutMs: 300_000,
+              timeoutMs: budget.timeoutMs,
+              idleTimeoutMs: budget.idleTimeoutMs,
+              onProgress: handleProgress,
             });
           };
 
@@ -1033,6 +1183,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             outputFormat,
             extractFiles,
             maxSummaryChars,
+            workspaceRoot: workspaceRootForAudit,
           });
 
           await store.mutate((draft) => {
@@ -1042,6 +1193,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               t.mode = actualMode;
               t.status = "completed";
               t.stage = undefined;
+              t.progress = undefined;
               t.conversationId = askResult.conversationId;
               t.conversationUrl = askResult.conversationUrl;
               t.result = askResult;
@@ -1065,6 +1217,22 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             if (task) {
               task.status = code === "NEED_AUTH" ? "need_auth" : "failed";
               task.error = { code, message, details };
+              const recUrl =
+                typeof details?.recoverableConversationUrl === "string"
+                  ? details.recoverableConversationUrl
+                  : typeof details?.currentUrl === "string"
+                    ? details.currentUrl
+                    : undefined;
+              const recCid =
+                typeof details?.conversationId === "string"
+                  ? details.conversationId
+                  : recUrl && /\/app\/[a-zA-Z0-9_-]+/.test(recUrl)
+                    ? extractConversationIdFromUrl(recUrl)
+                    : undefined;
+              if (recCid && !task.conversationId) task.conversationId = recCid;
+              if (recUrl && !task.conversationUrl && /\/app\/[a-zA-Z0-9_-]+/.test(recUrl)) {
+                task.conversationUrl = recUrl;
+              }
               task.updatedAt = new Date().toISOString();
             }
           });
@@ -1083,6 +1251,10 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
                     bundledCount: bundle.bundledFiles.length,
                     directCount: bundle.directFiles.length,
                     skippedCount: bundle.skippedFiles.length,
+                    ...(bundle.lowSignalExcludedCount
+                      ? { lowSignalExcludedCount: bundle.lowSignalExcludedCount }
+                      : {}),
+                    ...(bundle.oversizedWarning ? { oversizedWarning: bundle.oversizedWarning } : {}),
                     estimatedInputTokensOffloaded: bundle.estimatedInputTokensOffloaded,
                   },
                 }
@@ -1116,6 +1288,8 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             taskId,
             plannedMode: routePlan.primaryMode,
             routeReason: routePlan.reason,
+            ...(bundle?.oversizedWarning ? { oversizedWarning: bundle.oversizedWarning } : {}),
+            ...(currentTask?.progress ? { progress: currentTask.progress } : {}),
             hint: `任务已超过 ${Math.round(waitMs / 1000)}s 仍在后台持续运行（未中断），请等待 30~60 秒后调用 gemini_web_get_task_status(task_id="${taskId}") 获取精简结果。`,
           });
           return;
@@ -1385,6 +1559,126 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/tokensave/harvest") {
+        const raw = await readJsonBody(req);
+        const inputTaskId = String(pickAlias(raw, "taskId", "task_id") || "").trim();
+        const inputConvId = String(pickAlias(raw, "conversationId", "conversation_id") || "").trim();
+        const snap = store.getSnapshot();
+        const existingTask = inputTaskId ? snap.tasks[inputTaskId] : undefined;
+        if (inputTaskId && !existingTask) {
+          sendJson(res, 404, {
+            ok: false,
+            error: { code: "INVALID_INPUT", message: `任务不存在: ${inputTaskId}` },
+          });
+          return;
+        }
+
+        const errDetails = existingTask?.error?.details;
+        const recoveredConvUrl =
+          existingTask?.conversationUrl ||
+          (typeof errDetails?.recoverableConversationUrl === "string"
+            ? errDetails.recoverableConversationUrl
+            : typeof errDetails?.currentUrl === "string" && /\/app\/[a-zA-Z0-9_-]+/.test(errDetails.currentUrl)
+              ? errDetails.currentUrl
+              : undefined);
+        const resolvedConvId =
+          inputConvId ||
+          existingTask?.conversationId ||
+          (typeof errDetails?.conversationId === "string" ? errDetails.conversationId : "") ||
+          (recoveredConvUrl ? extractConversationIdFromUrl(recoveredConvUrl) : "");
+        if (!resolvedConvId) {
+          throw new BridgeError(
+            "INVALID_INPUT",
+            "无法确定要拾取的对话 ID：请传入 --conversation-id <id>，或确保原任务已成功跳转至 /app/<id>。",
+          );
+        }
+
+        const meta = existingTask?.savedTokenSaveMeta;
+        const targetTaskId = existingTask?.id || `harvest-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+        const accountId =
+          typeof raw.account === "string" && raw.account.trim()
+            ? raw.account.trim()
+            : existingTask?.accountId;
+        const mode = (typeof raw.mode === "string" && raw.mode.trim()
+          ? raw.mode.trim()
+          : meta?.actualMode || existingTask?.mode || "task") as InteractionMode;
+        const goal =
+          typeof raw.goal === "string" && raw.goal.trim()
+            ? raw.goal.trim()
+            : meta?.goal || existingTask?.prompt || `Harvest conversation ${resolvedConvId}`;
+        const taskType = (pickAlias(raw, "taskType", "task_type") || meta?.taskType || "analyze") as TokenSaveTaskType;
+        const outputPath = (pickAlias(raw, "outputPath", "output_path") as string | undefined) || meta?.outputPath;
+        const outputFormat = (pickAlias(raw, "outputFormat", "output_format") ||
+          meta?.outputFormat) as TokenSaveOutputFormat | undefined;
+        const extractFiles =
+          pickAlias(raw, "extractFiles", "extract_files") === true || meta?.extractFiles === true;
+        const maxSummaryChars =
+          typeof pickAlias(raw, "maxSummaryChars", "max_summary_chars") === "number"
+            ? (pickAlias(raw, "maxSummaryChars", "max_summary_chars") as number)
+            : meta?.maxSummaryChars;
+        const workspaceRoot =
+          (pickAlias(raw, "workspaceRoot", "workspace_root") as string | undefined) || meta?.workspaceRoot;
+        const timeoutMs =
+          typeof pickAlias(raw, "timeoutMs", "timeout_ms") === "number"
+            ? (pickAlias(raw, "timeoutMs", "timeout_ms") as number)
+            : 480_000;
+
+        const askResult = await engine.harvestConversation({
+          account: accountId,
+          conversationId: resolvedConvId,
+          mode,
+          taskId: targetTaskId,
+          timeoutMs,
+        });
+
+        const digest = materializeAndAuditOutput({
+          paths,
+          taskId: targetTaskId,
+          goal,
+          taskType,
+          requestedMode: meta?.requestedMode ?? "auto",
+          actualMode: mode,
+          routeReason: meta?.routeReason ? `${meta.routeReason}:harvested` : "harvested_from_web",
+          askResult,
+          outputPath,
+          outputFormat,
+          extractFiles,
+          maxSummaryChars,
+          workspaceRoot,
+          bundledFileLineCounts: meta?.bundledFileLineCounts,
+        });
+
+        await store.mutate((draft) => {
+          const nowIso = new Date().toISOString();
+          const prev = draft.tasks[targetTaskId];
+          draft.tasks[targetTaskId] = {
+            id: targetTaskId,
+            type: "tokensave",
+            accountId: askResult.accountId,
+            status: "completed",
+            prompt: goal,
+            model: askResult.modelActive ?? prev?.model,
+            mode,
+            conversationId: askResult.conversationId,
+            conversationUrl: askResult.conversationUrl,
+            result: askResult,
+            tokenSave: digest,
+            ...(meta ? { savedTokenSaveMeta: meta } : {}),
+            createdAt: prev?.createdAt ?? nowIso,
+            updatedAt: nowIso,
+          };
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          status: "completed",
+          harvested: true,
+          taskId: targetTaskId,
+          tokenSave: compactTokenSaveDigestForOutput(digest),
+        });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/tokensave/goal/stop") {
         const raw = await readJsonBody(req);
         const goalId = String(pickAlias(raw, "goalId", "goal_id") || "");
@@ -1499,7 +1793,11 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
     store.clearDaemonInfoIfOwner(process.pid);
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
-      setTimeout(resolve, 1500);
+      server.closeIdleConnections?.();
+      setTimeout(() => {
+        server.closeAllConnections?.();
+        resolve();
+      }, 1500);
     });
   };
 

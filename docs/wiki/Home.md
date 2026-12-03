@@ -1,4 +1,4 @@
-# Antigravity Gemini Web Plugin Wiki (`v1.3.0`)
+# Antigravity Gemini Web Plugin Wiki (`v1.4.0`)
 
 Welcome to the documentation hub for **Antigravity Gemini Web Bridge** — a local-first MCP server, 6-skill suite, and zero-search CLI shim that connects Antigravity to **Gemini Web (`gemini.google.com`)** using your own Chrome/Edge browser.
 
@@ -11,7 +11,7 @@ Welcome to the documentation hub for **Antigravity Gemini Web Bridge** — a loc
    - The 5 code-enforced safety boundaries (`allowedPaths`, anti-test-tampering, destructive command blocklist, Round-0 rollback, objective Exit Gate).
    - How `tokensave-goal` converges hard bugs without infinite loops or hallucinated completion.
 3. **[Troubleshooting & FAQ](./Troubleshooting-and-FAQ.md)**
-   - Clean login flow, multi-account failover, Windows PowerShell quoting tips, and `cli.mjs` zero-search fallback.
+   - Clean login flow, multi-account failover, zero-quota `tokensave-harvest` recovery, `stop --drain` shutdown guard, Windows PowerShell quoting tips, and `cli.mjs` zero-search fallback.
 
 ## Quick Architecture Overview
 

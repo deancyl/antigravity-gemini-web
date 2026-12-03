@@ -30,8 +30,31 @@ import {
   InteractionMode,
   MediaAsset,
   SelectorsConfig,
+  TaskProgress,
   ThinkingLevel,
 } from "./types.js";
+
+const TRANSIENT_GEMINI_CODE_DOWNLOAD_RE = /^gemini-code-\d+\.[a-z0-9]+$/i;
+
+export function isTransientCodeSnippetDownloadName(filename: string): boolean {
+  return TRANSIENT_GEMINI_CODE_DOWNLOAD_RE.test(path.basename(filename.trim()));
+}
+
+export function evaluateLivenessTimeout(params: {
+  elapsedMs: number;
+  idleMs: number;
+  timeoutMs: number;
+  idleTimeoutMs: number;
+  hasObservedStart: boolean;
+}): "continue" | "idle_stalled" | "hard_timeout" {
+  if (params.elapsedMs >= params.timeoutMs) {
+    return "hard_timeout";
+  }
+  if (params.hasObservedStart && params.idleTimeoutMs > 0 && params.idleMs >= params.idleTimeoutMs) {
+    return "idle_stalled";
+  }
+  return "continue";
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1121,20 +1144,74 @@ export class GeminiEngine {
     accountId: string,
     taskId = `wait-${Date.now()}`,
     isNewConversation = false,
+    idleTimeoutMs?: number,
+    onProgress?: (progress: TaskProgress) => void,
   ): Promise<{ latestResponse: Locator | null; quotaWarning?: string }> {
     const startTs = Date.now();
-    const deadline = startTs + timeoutMs;
+    const effectiveIdleTimeoutMs = Math.min(
+      timeoutMs,
+      Math.max(45_000, idleTimeoutMs ?? (mode === "task" || mode === "deep_research" ? 180_000 : 150_000)),
+    );
     let sawGenerating = false;
     let stableTicks = 0;
     let lastTextLen = -1;
+    let lastObservedLen = -1;
+    let lastActivitySig = "";
+    let lastProgressAt = startTs;
+    let lastProgressEmitAt = 0;
+    let lastReportedPhase: TaskProgress["phase"] | "" = "";
+    let reportedConversationId = hasRealConversationIdInUrl(page.url())
+      ? extractConversationIdFromUrl(page.url())
+      : "";
+    let reportedConversationUrl = reportedConversationId ? page.url() : "";
     let quotaWarning: string | undefined;
 
+    const emitProgress = (
+      phase: TaskProgress["phase"],
+      chars: number,
+      thinkingSteps: number | undefined,
+      force = false,
+    ): void => {
+      if (!onProgress) return;
+      const now = Date.now();
+      if (!force && phase === lastReportedPhase && now - lastProgressEmitAt < 4000) return;
+      lastReportedPhase = phase;
+      lastProgressEmitAt = now;
+      try {
+        onProgress({
+          phase,
+          chars: Math.max(0, chars),
+          ...(thinkingSteps && thinkingSteps > 0 ? { thinkingSteps } : {}),
+          ...(reportedConversationId ? { conversationId: reportedConversationId } : {}),
+          ...(reportedConversationUrl ? { conversationUrl: reportedConversationUrl } : {}),
+          updatedAt: new Date(now).toISOString(),
+        });
+      } catch {
+        // never abort response wait on progress observer error
+      }
+    };
+
+    emitProgress("submitting", 0, undefined, true);
     await sleep(1200);
 
-    while (Date.now() < deadline) {
+    while (true) {
+      const now = Date.now();
       // Check mid-flight auth / quota warning
-      if (page.url().includes("accounts.google.com")) {
+      const currentUrl = page.url();
+      if (currentUrl.includes("accounts.google.com")) {
         await this.checkAuthAndChallenges(page, accountId, selectors);
+      }
+
+      if (hasRealConversationIdInUrl(currentUrl)) {
+        const cid = extractConversationIdFromUrl(currentUrl);
+        if (cid && cid !== reportedConversationId) {
+          reportedConversationId = cid;
+          reportedConversationUrl = currentUrl;
+          lastProgressAt = now;
+          emitProgress(sawGenerating ? "thinking" : "submitting", Math.max(0, lastObservedLen), undefined, true);
+        } else if (reportedConversationId && currentUrl !== reportedConversationUrl) {
+          reportedConversationUrl = currentUrl;
+        }
       }
 
       const toast = await this.detectQuotaWarning(page, selectors);
@@ -1153,8 +1230,8 @@ export class GeminiEngine {
         mode === "chat" &&
         isNewConversation &&
         !hasNewResponse &&
-        Date.now() - startTs >= 90_000 &&
-        !hasRealConversationIdInUrl(page.url())
+        now - startTs >= 90_000 &&
+        !hasRealConversationIdInUrl(currentUrl)
       ) {
         if (stopVisible) {
           const stopLoc = await findFirstVisible(page, selectors.stopButton, 1000);
@@ -1166,32 +1243,86 @@ export class GeminiEngine {
         const diag = await this.captureDiagnostics(page, taskId, "chat_pending_stall");
         throw new BridgeError(
           "TIMEOUT",
-          `Chat 模式等待首字超过 90s 仍停留在 ${page.url()}（疑似 4 Neon Chat+附件服务端挂起），已提前中止以触发自动回退。`,
-          { currentUrl: page.url(), mode, quotaWarning, pendingStall: true, ...diag },
+          `Chat 模式等待首字超过 90s 仍停留在 ${currentUrl}（疑似 4 Neon Chat+附件服务端挂起），已提前中止以触发自动回退。`,
+          { currentUrl, mode, quotaWarning, pendingStall: true, ...diag },
         );
+      }
+
+      let liveTextLen = 0;
+      let rawText = "";
+      if (hasNewResponse && latest) {
+        rawText = (await latest.locator.innerText().catch(() => "")).trim();
+        liveTextLen = rawText.length;
+      }
+
+      let thinkingSteps = 0;
+      let activitySig = `${liveTextLen}`;
+      if (mode === "task" || mode === "deep_research") {
+        const taskPulse = await page
+          .evaluate(() => {
+            const nodes = Array.from(
+              document.querySelectorAll("spark-thinking-steps, remy-plan-pill, [data-test-id*='thinking']"),
+            );
+            let totalLen = 0;
+            let stepCount = 0;
+            for (const n of nodes) {
+              const txt = (n.textContent || "").trim();
+              totalLen += txt.length;
+              stepCount += Math.max(1, n.querySelectorAll("li, [role='listitem'], .step, p").length);
+            }
+            return { totalLen, stepCount };
+          })
+          .catch(() => ({ totalLen: 0, stepCount: 0 }));
+        thinkingSteps = taskPulse.stepCount;
+        activitySig = `${liveTextLen}:${taskPulse.totalLen}:${taskPulse.stepCount}`;
+      }
+
+      if (liveTextLen !== lastObservedLen || activitySig !== lastActivitySig) {
+        lastObservedLen = liveTextLen;
+        lastActivitySig = activitySig;
+        lastProgressAt = now;
       }
 
       if (stopVisible) {
         sawGenerating = true;
         stableTicks = 0;
+        const looksTransitional =
+          liveTextLen < 160 &&
+          /^(thinking it through|working on it|planning|creating plan|正在思考|正在规划)/i.test(rawText);
+        emitProgress(
+          liveTextLen > 0 && !looksTransitional ? "streaming" : "thinking",
+          liveTextLen,
+          thinkingSteps || undefined,
+        );
+
+        const liveness = evaluateLivenessTimeout({
+          elapsedMs: now - startTs,
+          idleMs: now - lastProgressAt,
+          timeoutMs,
+          idleTimeoutMs: effectiveIdleTimeoutMs,
+          hasObservedStart: true,
+        });
+        if (liveness === "idle_stalled" || liveness === "hard_timeout") {
+          break;
+        }
         await sleep(1000);
         continue;
       }
 
       // Fail-fast guard: if a brand-new conversation has not entered generation, produced any response,
-      // or navigated to /app/<id> within 30s, capture diagnostics instead of burning 300s waiting.
+      // or navigated to /app/<id> within 30s, capture diagnostics instead of burning timeout waiting.
       if (
         isNewConversation &&
         !sawGenerating &&
         !hasNewResponse &&
-        Date.now() - startTs >= 30_000 &&
-        !hasRealConversationIdInUrl(page.url())
+        now - startTs >= 30_000 &&
+        !hasRealConversationIdInUrl(currentUrl)
       ) {
         const diag = await this.captureDiagnostics(page, taskId, "submission_stalled");
         throw new BridgeError(
           "TIMEOUT",
-          `新对话提交后 30s 内未进入生成状态且页面仍停留在 ${page.url()}（可能上传附件未完成或发送被拦截），已快速中止并保存诊断截图。`,
-          { currentUrl: page.url(), mode, quotaWarning, ...diag },
+          `新对话提交后 30s 内未进入生成状态且页面仍停留在 ${currentUrl}（可能上传附件未完成或发送被拦截），已快速中止并保存诊断截图。`,
+          { currentUrl, mode, quotaWarning, ...diag },
         );
       }
 
@@ -1209,8 +1340,7 @@ export class GeminiEngine {
             ],
             300,
           )) !== null;
-        const rawText = (await latest.locator.innerText().catch(() => "")).trim();
-        const textLen = rawText.length;
+        const textLen = liveTextLen;
         const isTaskTransitional =
           mode === "task" &&
           !hasCopyBtn &&
@@ -1218,6 +1348,12 @@ export class GeminiEngine {
           /^(thinking it through|working on it|planning|creating plan|正在思考|正在规划)/i.test(
             rawText,
           );
+
+        emitProgress(
+          isTaskTransitional ? "thinking" : "streaming",
+          textLen,
+          thinkingSteps || undefined,
+        );
 
         const mediaReady = await this.checkMediaReadiness(page, latest.locator, selectors, mode);
 
@@ -1234,6 +1370,7 @@ export class GeminiEngine {
             lastTextLen = textLen;
           }
           if (stableTicks >= 2 || (sawGenerating && stableTicks >= 1)) {
+            emitProgress("downloading", textLen, thinkingSteps || undefined, true);
             return { latestResponse: latest.locator, quotaWarning };
           }
         } else if (!isTaskTransitional && sawGenerating && textLen > 0 && mediaReady) {
@@ -1244,9 +1381,21 @@ export class GeminiEngine {
             lastTextLen = textLen;
           }
           if (stableTicks >= 4) {
+            emitProgress("downloading", textLen, thinkingSteps || undefined, true);
             return { latestResponse: latest.locator, quotaWarning };
           }
         }
+      }
+
+      const liveness = evaluateLivenessTimeout({
+        elapsedMs: now - startTs,
+        idleMs: now - lastProgressAt,
+        timeoutMs,
+        idleTimeoutMs: effectiveIdleTimeoutMs,
+        hasObservedStart: sawGenerating || hasNewResponse || Boolean(reportedConversationId),
+      });
+      if (liveness === "idle_stalled" || liveness === "hard_timeout") {
+        break;
       }
 
       await sleep(1000);
@@ -1259,15 +1408,47 @@ export class GeminiEngine {
         (await findFirstVisible(latest.locator, selectors.copyResponseButton, 300)) !== null;
       const tailText = (await latest.locator.innerText().catch(() => "")).trim();
       if (!stopStillVisible && (hasCopyBtn || tailText.length >= 120)) {
+        emitProgress("downloading", tailText.length, undefined, true);
         return { latestResponse: latest.locator, quotaWarning };
       }
     }
 
-    const diag = await this.captureDiagnostics(page, taskId, "response_timeout");
+    const finalUrl = page.url();
+    if (!reportedConversationId && hasRealConversationIdInUrl(finalUrl)) {
+      reportedConversationId = extractConversationIdFromUrl(finalUrl);
+      reportedConversationUrl = finalUrl;
+    }
+    const elapsedSec = Math.round((Date.now() - startTs) / 1000);
+    const idleSec = Math.round((Date.now() - lastProgressAt) / 1000);
+    const stalledByIdle = Date.now() - startTs < timeoutMs && idleSec >= Math.round(effectiveIdleTimeoutMs / 1000);
+    const diag = await this.captureDiagnostics(
+      page,
+      taskId,
+      stalledByIdle ? "response_stalled" : "response_timeout",
+    );
+    const harvestHint = reportedConversationId
+      ? ` 网页端对话 ${reportedConversationUrl} 可能仍在收尾，可执行 tokensave-harvest --task-id ${taskId}（或 --conversation-id ${reportedConversationId}）零额度拾取结果。`
+      : "";
     throw new BridgeError(
       "TIMEOUT",
-      `等待 Gemini 回复超时（${Math.round(timeoutMs / 1000)}s）。如为长任务，请使用异步任务接口并轮询状态。`,
-      { currentUrl: page.url(), mode, quotaWarning, ...diag },
+      stalledByIdle
+        ? `等待 Gemini 回复无进展超时（已运行 ${elapsedSec}s，连续 ${idleSec}s 无文本/步骤变化）。${harvestHint}`
+        : `等待 Gemini 回复超过硬上限（${Math.round(timeoutMs / 1000)}s）。${harvestHint}`,
+      {
+        currentUrl: finalUrl,
+        ...(reportedConversationId
+          ? {
+              conversationId: reportedConversationId,
+              recoverableConversationUrl: reportedConversationUrl || finalUrl,
+            }
+          : {}),
+        mode,
+        quotaWarning,
+        elapsedSec,
+        idleSec,
+        stalledByIdle,
+        ...diag,
+      },
     );
   }
 
@@ -1454,6 +1635,17 @@ export class GeminiEngine {
       for (let i = 0; i < dlCount; i++) {
         const btn = dlBtns.nth(i);
         if (!(await btn.isVisible().catch(() => false))) continue;
+        // Root-cause exclusion: never click Gemini's per-code-block "Download code" icon buttons
+        // (avoids triggering redundant gemini-code-<ts>.txt downloads & Chrome multi-download prompts)
+        const isCodeBlockDownloadBtn = await btn
+          .evaluate((el) => {
+            if (el.closest("code-block, .code-block, pre")) return true;
+            const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+            if (/^download code\b|^下载代码/.test(aria)) return true;
+            return false;
+          })
+          .catch(() => false);
+        if (isCodeBlockDownloadBtn) continue;
         try {
           const [download] = await Promise.all([
             page.waitForEvent("download", { timeout: 30000 }),
@@ -1462,6 +1654,10 @@ export class GeminiEngine {
           const fallbackName = `media-${String(dlIdx).padStart(2, "0")}.png`;
           const rawSuggested = download.suggestedFilename() || fallbackName;
           const originalName = sanitizeDownloadName(rawSuggested, fallbackName);
+          if (isTransientCodeSnippetDownloadName(originalName)) {
+            await download.cancel().catch(() => undefined);
+            continue;
+          }
           const dedupeKey = originalName.toLowerCase();
           if (seenDownloadNames.has(dedupeKey)) {
             await download.cancel().catch(() => undefined);
@@ -2013,6 +2209,8 @@ export class GeminiEngine {
         session.accountId,
         taskId,
         !options.conversationId,
+        options.idleTimeoutMs,
+        options.onProgress,
       );
 
       const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors);
@@ -2072,6 +2270,152 @@ export class GeminiEngine {
         modelRequested: options.model,
         modelActive: activeModel,
         ...(activeThinkingLevel ? { thinkingLevelActive: activeThinkingLevel } : {}),
+        mode,
+        text,
+        markdownSource: source,
+        ...(canvasText ? { canvasText } : {}),
+        media,
+        ...(quotaWarning ? { quotaWarning } : {}),
+        durationMs: Date.now() - startTs,
+      };
+    });
+  }
+
+  /**
+   * Zero-quota post-timeout recovery: open an existing Gemini Web conversation (/app/<id>),
+   * wait if it is still finishing generation, and harvest the final response + real artifacts.
+   */
+  async harvestConversation(options: {
+    account?: string;
+    conversationId: string;
+    mode?: InteractionMode;
+    taskId?: string;
+    timeoutMs?: number;
+    idleTimeoutMs?: number;
+    onProgress?: (progress: TaskProgress) => void;
+  }): Promise<AskResult> {
+    const startTs = Date.now();
+    const rawConv = options.conversationId.trim();
+    if (!rawConv) {
+      throw new BridgeError("INVALID_INPUT", "harvestConversation 缺少 conversationId");
+    }
+    const normalizedConvId = rawConv.startsWith("http") ? extractConversationIdFromUrl(rawConv) : rawConv;
+    const snap = this.store.getSnapshot();
+    const savedConv =
+      snap.conversations[normalizedConvId] ??
+      Object.values(snap.conversations).find((c) => c.url === rawConv);
+    const accountId =
+      options.account?.trim() ||
+      savedConv?.accountId ||
+      snap.defaultAccount ||
+      this.config.defaultAccount;
+    const mode: InteractionMode = options.mode ?? savedConv?.mode ?? "task";
+    const taskId = options.taskId || `harvest-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+    const selectors = this.getSelectors();
+
+    return this.chromeManager.withAccountLock(accountId, async (session) => {
+      const targetUrl = rawConv.startsWith("http")
+        ? rawConv
+        : buildConversationUrl(selectors.appUrl, this.config.language, normalizedConvId);
+      await this.ensurePageLoaded(session, selectors, targetUrl, false);
+      const page = session.page;
+
+      // Wait up to 20s for conversation DOM to hydrate (either an existing response or active stop button)
+      const hydrateDeadline = Date.now() + 20_000;
+      let latest = await this.getLatestResponseLocator(page, selectors);
+      let stopVisible = await isAnyVisible(page, selectors.stopButton, 400);
+      while (!latest && !stopVisible && Date.now() < hydrateDeadline) {
+        await sleep(800);
+        latest = await this.getLatestResponseLocator(page, selectors);
+        stopVisible = await isAnyVisible(page, selectors.stopButton, 300);
+      }
+
+      if (!latest && !stopVisible) {
+        const diag = await this.captureDiagnostics(page, taskId, "harvest_no_response");
+        throw new BridgeError(
+          "SELECTOR_FAILED",
+          `打开对话 ${targetUrl} 后 20s 内未检测到任何模型回复或生成状态（可能对话不存在或账号不匹配）。`,
+          { accountId, targetUrl, ...diag },
+        );
+      }
+
+      let latestResponse: Locator | null = latest?.locator ?? null;
+      let quotaWarning: string | undefined;
+
+      const rawNow = latestResponse ? (await latestResponse.innerText().catch(() => "")).trim() : "";
+      const hasCopyNow = latestResponse
+        ? (await findFirstVisible(latestResponse, selectors.copyResponseButton, 300)) !== null
+        : false;
+      const looksStillWorking =
+        stopVisible ||
+        !latestResponse ||
+        (mode === "task" &&
+          !hasCopyNow &&
+          rawNow.length < 160 &&
+          /^(thinking it through|working on it|planning|creating plan|正在思考|正在规划)/i.test(rawNow));
+
+      if (looksStillWorking) {
+        const effectiveTimeout = options.timeoutMs ?? 480_000;
+        const previousCount = latest && latest.count > 0 ? latest.count - 1 : 0;
+        const waited = await this.waitForResponseComplete(
+          page,
+          selectors,
+          previousCount,
+          mode,
+          effectiveTimeout,
+          session.accountId,
+          taskId,
+          false,
+          options.idleTimeoutMs ?? 180_000,
+          options.onProgress,
+        );
+        latestResponse = waited.latestResponse;
+        quotaWarning = waited.quotaWarning;
+      }
+
+      const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors);
+      const canvasText =
+        mode === "canvas" || mode === "task"
+          ? await this.extractCanvasContent(page, selectors)
+          : undefined;
+      const media = await this.downloadMediaAssets(page, latestResponse, selectors, taskId);
+      const finalUrl = page.url();
+      const finalConvId = hasRealConversationIdInUrl(finalUrl)
+        ? extractConversationIdFromUrl(finalUrl)
+        : normalizedConvId;
+
+      let activeModel: string | undefined = savedConv?.model;
+      const picker = await findFirstVisible(page, selectors.modelPickerButton, 600);
+      if (picker) {
+        const detected = (await picker.locator.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+        if (detected) activeModel = detected;
+      }
+
+      await this.store.mutate((draft) => {
+        const now = new Date().toISOString();
+        draft.conversations[finalConvId] = {
+          id: finalConvId,
+          accountId: session.accountId,
+          url: finalUrl,
+          title: draft.conversations[finalConvId]?.title ?? `harvested:${finalConvId}`,
+          model: activeModel,
+          mode,
+          createdAt: draft.conversations[finalConvId]?.createdAt ?? now,
+          updatedAt: now,
+        };
+      });
+
+      appendLog(
+        this.paths,
+        "INFO",
+        `harvest done account=${session.accountId} mode=${mode} conv=${finalConvId} chars=${text.length} media=${media.length}`,
+      );
+
+      return {
+        accountId: session.accountId,
+        conversationId: finalConvId,
+        conversationUrl: finalUrl,
+        modelActive: activeModel,
         mode,
         text,
         markdownSource: source,
