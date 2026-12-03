@@ -154,7 +154,7 @@ test("browser-finder: detects installed Chrome and fails explicitly on invalid c
     () =>
       detectBrowserExecutable({
         preferredBrowser: "chrome",
-        chromeExecutablePath: "Z:\\nonexistent\\chrome.exe",
+        chromeExecutablePath: path.join(os.tmpdir(), "gwb-nonexistent-browser-dir", "chrome.exe"),
       }),
     (err: unknown) => err instanceof BridgeError && err.code === "BROWSER_NOT_FOUND",
   );
