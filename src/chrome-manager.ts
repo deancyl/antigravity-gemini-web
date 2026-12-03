@@ -1,5 +1,6 @@
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Browser, BrowserContext, chromium, Page } from "playwright-core";
 import { detectBrowserExecutable } from "./browser-finder.js";
@@ -250,11 +251,15 @@ export class ChromeManager {
       "}",
     ].join("\n");
 
+    const tmpPs1 = path.join(
+      os.tmpdir(),
+      `gwb-cleanup-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.ps1`,
+    );
     try {
-      const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+      fs.writeFileSync(tmpPs1, `\uFEFF${psScript}\r\n`, "utf8");
       const rawBuf = execFileSync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1],
         { windowsHide: true, timeout: 10000 },
       );
       const out = rawBuf.toString("utf8").trim();
@@ -273,6 +278,12 @@ export class ChromeManager {
       }
     } catch {
       // Non-fatal: proceed to normal launch check
+    } finally {
+      try {
+        if (fs.existsSync(tmpPs1)) fs.unlinkSync(tmpPs1);
+      } catch {
+        // ignore cleanup failure
+      }
     }
     return { hadVisibleWindow: false, cleanedCount: 0 };
   }

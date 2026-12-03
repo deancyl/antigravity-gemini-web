@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -3138,4 +3138,32 @@ test("v1.4.2 Q1-Q4 fixes: red-zone subagent routing, CLI apply/path resolution, 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("windows launchers avoid -EncodedCommand EPERM trap and daemon --help exits cleanly", async () => {
+  const srcDir = path.resolve(process.cwd(), "src");
+  for (const name of ["daemon-client.ts", "chrome-manager.ts"]) {
+    const content = fs.readFileSync(path.join(srcDir, name), "utf8");
+    assert.equal(
+      content.includes("-EncodedCommand"),
+      false,
+      `${name} must not invoke powershell -EncodedCommand (triggers EPERM and poisons subsequent spawns)`,
+    );
+  }
+
+  const dcMod = (await import("../src/daemon-client.js")) as Record<string, unknown>;
+  assert.equal(typeof dcMod.buildWindowsDetachedVbsScript, "function");
+  const vbs = (dcMod.buildWindowsDetachedVbsScript as () => string)();
+  assert.equal(/^[\x00-\x7F]+$/.test(vbs), true, "VBS launcher must be 100% pure ASCII");
+  assert.equal(vbs.includes("WScript.Arguments(0)"), true);
+  assert.equal(vbs.includes("ShortPath"), true);
+
+  const daemonDist = path.resolve(process.cwd(), "dist", "src", "daemon.js");
+  const helpRes = spawnSync(process.execPath, [daemonDist, "--help"], {
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+  });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout || "", /--daemon-main/);
 });

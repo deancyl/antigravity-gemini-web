@@ -1872,6 +1872,34 @@ const isDirectMain =
   import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/").split("/").slice(-2).join("/"));
 
 if (isDirectMain || process.argv.includes("--daemon-main")) {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    console.log("用法: node dist/src/daemon.js [--daemon-main]");
+    process.exit(0);
+  }
+  const paths = buildPaths();
+  const config = loadConfig(paths);
+  const store = new StateStore(paths, config.defaultAccount);
+  const existing = store.readDaemonInfo();
+  let alreadyAlive = false;
+  if (existing) {
+    try {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 1200);
+      const resp = await fetch(`http://${existing.host}:${existing.port}/api/health`, { signal: ac.signal });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (json?.ok === true && json?.app === "gemini-web-bridge") {
+          alreadyAlive = true;
+        }
+      }
+    } catch {
+      // Not alive; safe to start daemon
+    }
+  }
+  if (alreadyAlive) {
+    process.exit(0);
+  }
   const running = await startDaemon();
   const handleSignal = async (): Promise<void> => {
     await running.stop();
