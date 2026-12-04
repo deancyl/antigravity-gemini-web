@@ -71,6 +71,40 @@ const CLIPBOARD_HOOK_SCRIPT = `
       });
     }
   } catch {}
+
+  // Fallback capture for document.execCommand('copy') paths in headless or legacy browsers
+  try {
+    document.addEventListener('copy', (e) => {
+      try {
+        const dt = e && e.clipboardData;
+        if (dt && typeof dt.setData === 'function' && !dt.__gwbWrapped) {
+          const origSetData = dt.setData.bind(dt);
+          dt.__gwbWrapped = true;
+          dt.setData = (type, data) => {
+            if (typeof data === 'string' && (!type || type === 'text/plain' || !window.__GEMINI_BRIDGE_CLIPBOARD__)) {
+              capture(data);
+            }
+            return origSetData(type, data);
+          };
+        }
+      } catch {}
+    }, true);
+
+    document.addEventListener('copy', (e) => {
+      try {
+        const dt = e && e.clipboardData;
+        const fromData = dt && typeof dt.getData === 'function' ? dt.getData('text/plain') : '';
+        if (fromData) {
+          capture(fromData);
+          return;
+        }
+        const sel = window.getSelection ? String(window.getSelection() || '') : '';
+        if (sel) {
+          capture(sel);
+        }
+      } catch {}
+    }, false);
+  } catch {}
 })();
 `;
 

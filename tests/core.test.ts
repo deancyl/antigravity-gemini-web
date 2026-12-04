@@ -28,6 +28,8 @@ import {
   evaluateLivenessTimeout,
   extractConversationIdFromUrl,
   isTransientCodeSnippetDownloadName,
+  sanitizeDomFallbackText,
+  shouldSkipModelSelectionOnContinuedTask,
 } from "../src/gemini-engine.js";
 import { findAvailablePort } from "../src/port-utils.js";
 import {
@@ -51,6 +53,7 @@ import {
   buildTranscriptHandoff,
   buildZipBuffer,
   compactTokenSaveDigestForOutput,
+  computeSimpleLineDelta,
   computeTokenSaveTimeoutBudget,
   extractFencedPatchBlocks,
   extractMarkdownSection,
@@ -3151,12 +3154,12 @@ test("windows launchers avoid -EncodedCommand EPERM trap and daemon --help exits
     );
   }
 
+  const dcSrc = fs.readFileSync(path.join(srcDir, "daemon-client.ts"), "utf8");
+  for (const bad of ["wscript", "schtasks", "Win32_Process", "ExecutionPolicy", ".vbs"]) {
+    assert.equal(dcSrc.includes(bad), false, `daemon-client.ts must not use antivirus-flagged launcher pattern: ${bad}`);
+  }
   const dcMod = (await import("../src/daemon-client.js")) as Record<string, unknown>;
-  assert.equal(typeof dcMod.buildWindowsDetachedVbsScript, "function");
-  const vbs = (dcMod.buildWindowsDetachedVbsScript as () => string)();
-  assert.equal(/^[\x00-\x7F]+$/.test(vbs), true, "VBS launcher must be 100% pure ASCII");
-  assert.equal(vbs.includes("WScript.Arguments(0)"), true);
-  assert.equal(vbs.includes("ShortPath"), true);
+  assert.equal(dcMod.buildWindowsDetachedVbsScript, undefined);
 
   const daemonDist = path.resolve(process.cwd(), "dist", "src", "daemon.js");
   const helpRes = spawnSync(process.execPath, [daemonDist, "--help"], {
@@ -3166,4 +3169,544 @@ test("windows launchers avoid -EncodedCommand EPERM trap and daemon --help exits
   });
   assert.equal(helpRes.status, 0);
   assert.match(helpRes.stdout || "", /--daemon-main/);
+});
+
+test("audit fixes: multi-file relative paths, prompt zip constraint, unfenced patch recovery, zero-pyc python check, multi-hunk diff, and zip safety gates", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-audit-fixes-"));
+  try {
+    // 1. Multi-file --context-path preserves workspaceRoot or common-ancestor relative paths & avoids basename collision
+    const ws = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "tests"), { recursive: true });
+    const fJob = path.join(ws, "src", "job_manager.py");
+    const fTest = path.join(ws, "tests", "test_new_features.py");
+    const fSrcIdx = path.join(ws, "src", "index.ts");
+    const fTestIdx = path.join(ws, "tests", "index.ts");
+    fs.writeFileSync(fJob, "def run_job():\n    return 1\n", "utf8");
+    fs.writeFileSync(fTest, "def test_job():\n    assert True\n", "utf8");
+    fs.writeFileSync(fSrcIdx, "export const a = 1;\n", "utf8");
+    fs.writeFileSync(fTestIdx, "export const b = 2;\n", "utf8");
+
+    const wsBundle = prepareContextUpload({
+      contextPaths: [fJob, fTest, fSrcIdx, fTestIdx],
+      workspaceRoot: ws,
+      packZip: true,
+      outDir: path.join(tmp, "out-ws"),
+    } as Parameters<typeof prepareContextUpload>[0] & { workspaceRoot?: string });
+    const wsPaths = wsBundle.bundledFiles.map((f) => f.path).sort();
+    assert.deepEqual(wsPaths, [
+      "src/index.ts",
+      "src/job_manager.py",
+      "tests/index.ts",
+      "tests/test_new_features.py",
+    ]);
+    const zipEntries = readZipEntries(fs.readFileSync(wsBundle.bundleFilePath!));
+    assert.deepEqual(
+      zipEntries.map((e) => e.name).sort(),
+      ["src/index.ts", "src/job_manager.py", "tests/index.ts", "tests/test_new_features.py"],
+    );
+
+    const commonBundle = prepareContextUpload({
+      contextPaths: [fJob, fTest],
+      outDir: path.join(tmp, "out-common"),
+    });
+    assert.deepEqual(
+      commonBundle.bundledFiles.map((f) => f.path).sort(),
+      ["src/job_manager.py", "tests/test_new_features.py"],
+    );
+
+    // 2. buildTokenSavePrompt discourages re-packaging .zip when taskType=code + extractFiles
+    const zipCodePrompt = buildTokenSavePrompt({
+      goal: "Fix race condition",
+      taskType: "code",
+      extractFiles: true,
+      goalRound: 1,
+      bundle: wsBundle,
+    });
+    assert.match(zipCodePrompt, /Do NOT waste steps rebuilding\/re-testing or re-packaging a `\.zip` archive/i);
+    assert.match(zipCodePrompt, /Prefer minimal `patch:<relative\/path>`/i);
+
+    // 3. Unfenced SEARCH/REPLACE recovery (dom_fallback lost triple backticks) + prose safety
+    const unfencedMd = [
+      "Unzipping context-codebase.zip...",
+      "Complete",
+      "## Executive Summary",
+      "- Fixed worker timeout.",
+      "",
+      "1. src/remote_worker.py",
+      "Python",
+      "<<<<<<< SEARCH",
+      "TIMEOUT = 10",
+      "=======",
+      "TIMEOUT = 30",
+      ">>>>>>> REPLACE",
+      "",
+      "Prose mention of <<<<<<< SEARCH without a valid pair should be ignored.",
+    ].join("\n");
+    const recovered = extractFencedPatchBlocks(unfencedMd);
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0].relativePath, "src/remote_worker.py");
+    assert.equal(recovered[0].language, "python");
+    assert.equal(recovered[0].hunks.length, 1);
+    assert.equal(recovered[0].hunks[0].search, "TIMEOUT = 10");
+    assert.equal(recovered[0].hunks[0].replace, "TIMEOUT = 30");
+
+    // 4. sanitizeDomFallbackText strips leading Task steps & trailing Complete
+    const cleanedFallback = sanitizeDomFallbackText(
+      [
+        "Show thinking",
+        "Unzipping context-codebase.zip...",
+        "context-codebase.zip",
+        "ZIP",
+        "## Executive Summary",
+        "- Real finding here.",
+        "Complete",
+      ].join("\n"),
+    );
+    assert.equal(cleanedFallback.startsWith("## Executive Summary"), true);
+    assert.equal(cleanedFallback.endsWith("- Real finding here."), true);
+
+    // 5. Python syntax check leaves ZERO __pycache__/*.pyc pollution in staged/ and still catches bad syntax
+    const pyStageDir = path.join(tmp, "py-stage");
+    fs.mkdirSync(pyStageDir, { recursive: true });
+    const pyGood = path.join(pyStageDir, "ok.py");
+    const pyBad = path.join(pyStageDir, "bad.py");
+    fs.writeFileSync(pyGood, "def greet(name: str) -> str:\n    return f'hi {name}'\n", "utf8");
+    fs.writeFileSync(pyBad, "def broken(:\n    return 1\n", "utf8");
+    const pyAudit = auditStagedFiles([
+      { relativePath: "ok.py", stagedPath: pyGood, bytes: 50, lines: 2, kind: "file", source: "markdown" },
+    ]);
+    assert.equal(pyAudit.passed, true);
+    assert.equal(fs.existsSync(path.join(pyStageDir, "__pycache__")), false);
+    const pyBadAudit = auditStagedFiles([
+      { relativePath: "bad.py", stagedPath: pyBad, bytes: 25, lines: 2, kind: "file", source: "markdown" },
+    ]);
+    assert.equal(pyBadAudit.passed, false);
+    assert.ok(pyBadAudit.issues.some((i) => i.code === "SYNTAX_ERROR" && i.message.includes("Python")));
+    assert.equal(fs.existsSync(path.join(pyStageDir, "__pycache__")), false);
+
+    // 6. computeSimpleLineDelta produces accurate multi-hunk unified diff (no pseudo full-file diff)
+    const baseLines = Array.from({ length: 200 }, (_, i) => `const line_${i + 1} = ${i + 1};`);
+    const modLines = [...baseLines];
+    modLines[4] = "const line_5 = 555;";
+    modLines[194] = "const line_195 = 19555;";
+    const delta = computeSimpleLineDelta(baseLines.join("\n"), modLines.join("\n"), "src/large.ts");
+    assert.equal(delta.action, "modify");
+    assert.equal(delta.addedLines, 2);
+    assert.equal(delta.removedLines, 2);
+    const hunkHeaders = delta.patch.match(/^@@ -\d+,\d+ \+\d+,\d+ @@$/gm) ?? [];
+    assert.equal(hunkHeaders.length, 2);
+
+    // 7. Dual-track priority (markdown patch > flattened zip) + flat-path misalignment block + ZIP junk filter + CRLF preservation
+    const toolRoot = createTempToolRoot();
+    try {
+      const paths = buildPaths(toolRoot);
+      const wsApply = path.join(tmp, "ws-apply");
+      fs.mkdirSync(path.join(wsApply, "src"), { recursive: true });
+      fs.mkdirSync(path.join(wsApply, "tests"), { recursive: true });
+      fs.writeFileSync(path.join(wsApply, "src", "job_manager.py"), "def run_job():\r\n    return 1\r\n", "utf8");
+      fs.writeFileSync(path.join(wsApply, "tests", "test_new_features.py"), "def test_a():\n    assert 1 == 1\n", "utf8");
+
+      const badZipPath = path.join(tmp, "dl-01-patched.zip");
+      fs.writeFileSync(
+        badZipPath,
+        buildZipBuffer([
+          { name: "job_manager.py", data: Buffer.from("def run_job():\n    return 999\n", "utf8") },
+          { name: "test_new_features.py", data: Buffer.from("def test_a():\n    assert 2 == 2\n", "utf8") },
+          { name: "__pycache__/job_manager.cpython-312.pyc", data: Buffer.from("junk", "utf8") },
+          { name: ".pytest_cache/README.md", data: Buffer.from("cache", "utf8") },
+          { name: "leftover.pyc", data: Buffer.from("junk", "utf8") },
+        ]),
+      );
+
+      const digest = materializeAndAuditOutput({
+        paths,
+        taskId: "ts-dual-track-guard",
+        goal: "Patch job_manager.py",
+        taskType: "code",
+        requestedMode: "auto",
+        actualMode: "task",
+        workspaceRoot: wsApply,
+        extractFiles: true,
+        askResult: {
+          accountId: "default",
+          conversationId: "conv-guard",
+          conversationUrl: "https://gemini.google.com/app/conv-guard",
+          mode: "task",
+          text: [
+            "## Executive Summary",
+            "- Patched `src/job_manager.py`.",
+            "",
+            "```python patch:src/job_manager.py",
+            "<<<<<<< SEARCH",
+            "    return 1",
+            "=======",
+            "    return 2",
+            ">>>>>>> REPLACE",
+            "```",
+          ].join("\n"),
+          markdownSource: "clipboard_hook",
+          media: [{ kind: "file", localPath: badZipPath, originalName: "patched.zip", sizeBytes: 512 }],
+          durationMs: 3000,
+        },
+      });
+
+      assert.ok(digest.stagedFiles.some((f) => f.relativePath === "src/job_manager.py" && f.kind === "patch" && f.source === "markdown"));
+      assert.ok(!digest.stagedFiles.some((f) => f.relativePath === "job_manager.py"));
+      assert.ok(!digest.stagedFiles.some((f) => f.relativePath.includes(".pyc") || f.relativePath.includes(".pytest_cache")));
+      assert.ok(digest.audit.issues.some((i) => i.code === "ZIP_SHADOWED_BY_MARKDOWN_PATCH"));
+      assert.ok(digest.audit.issues.some((i) => i.code === "ZIP_FLAT_PATH_MISALIGNED" && i.file === "test_new_features.py"));
+
+      const dryGuard = applyStagedFiles({
+        paths,
+        taskId: "ts-dual-track-guard",
+        workspaceRoot: wsApply,
+        dryRun: true,
+      });
+      assert.equal(dryGuard.audit.passed, false);
+      assert.ok(dryGuard.audit.issues.some((i) => i.code === "ZIP_FLAT_PATH_MISALIGNED"));
+      const dryEntry = dryGuard.files.find((f) => f.relativePath === "src/job_manager.py") as unknown as { source?: string };
+      assert.equal(dryEntry?.source, "markdown");
+
+      const applyOk = applyStagedFiles({
+        paths,
+        taskId: "ts-dual-track-guard",
+        workspaceRoot: wsApply,
+        files: ["src/job_manager.py"],
+        dryRun: false,
+      });
+      assert.equal(applyOk.appliedCount, 1);
+      const updatedJob = fs.readFileSync(path.join(wsApply, "src", "job_manager.py"), "utf8");
+      assert.equal(updatedJob, "def run_job():\r\n    return 2\r\n");
+
+      // 8. auditReportCitations tolerates a/ b/ and workspace-basename prefixes
+      const citeAudit = auditReportCitations(
+        "Checked `a/src/job_manager.py:1-2` and `ws-apply/src/job_manager.py:2`.",
+        {},
+        wsApply,
+      );
+      assert.equal(citeAudit.checkedCount, 2);
+      assert.equal(citeAudit.validCount, 2);
+      assert.equal(citeAudit.suspectCount, 0);
+    } finally {
+      fs.rmSync(toolRoot, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round 2 fixes: valid ts/tsx audit, anchored lazy patterns, zh dom fallback cleanup, unfenced anti-crosstalk, myers empty-mid, mixed CRLF, selectors, and continued task model guard", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-r2-fixes-"));
+  try {
+    // 1. Valid .ts and .tsx files pass TS 5.8 syntax audit; inline string literal does not trigger lazy truncation
+    const stageDir = path.join(tmp, "stage");
+    fs.mkdirSync(stageDir, { recursive: true });
+    const goodTs = path.join(stageDir, "good.ts");
+    const goodTsx = path.join(stageDir, "comp.tsx");
+    const badLazy = path.join(stageDir, "lazy_real.ts");
+    fs.writeFileSync(
+      goodTs,
+      [
+        "export interface Sample { id: number; note: string }",
+        'export const hint = "NEVER emit `//' + ' ... existing code ...` inside output";',
+        "export function add(a: number, b: number): number { return a + b; }",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      goodTsx,
+      "export function Badge(props: { label: string }) { return <span>{props.label}</span>; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      badLazy,
+      ["export function demo() {", "  //" + " ... existing code ...", "  return 1;", "}"].join("\n"),
+      "utf8",
+    );
+
+    const goodAudit = auditStagedFiles([
+      { relativePath: "good.ts", stagedPath: goodTs, bytes: 180, lines: 3, kind: "file", source: "markdown" },
+      { relativePath: "comp.tsx", stagedPath: goodTsx, bytes: 90, lines: 1, kind: "file", source: "markdown" },
+    ]);
+    assert.equal(goodAudit.passed, true);
+
+    const lazyAudit = auditStagedFiles([
+      { relativePath: "lazy_real.ts", stagedPath: badLazy, bytes: 70, lines: 4, kind: "file", source: "markdown" },
+    ]);
+    assert.equal(lazyAudit.passed, false);
+
+    // 2. sanitizeDomFallbackText strips Chinese Task steps & standalone <name>\nZIP card badges
+    const zhCleaned = sanitizeDomFallbackText(
+      [
+        "解压你的 context-codebase.zip...",
+        "查看 src/tokensave.ts",
+        "修改你的网页前端代码以支持动态分镜",
+        "正在应用补丁...",
+        "整理你的修改摘要...",
+        "Executive Summary",
+        "minimax_h3_pw_pacing_patch",
+        "ZIP",
+        "- 保留真实正文",
+        "已完成",
+      ].join("\n"),
+    );
+    assert.equal(zhCleaned, "Executive Summary\n- 保留真实正文");
+
+    // 3. Unfenced parser supports stripped-fence "<lang> patch:<path>" and clears activeUnfencedPath on prose
+    const unfencedCrosstalkMd = [
+      "python patch:src/foo.py",
+      "<<<<<<< SEARCH",
+      "A = 1",
+      "=======",
+      "A = 2",
+      ">>>>>>> REPLACE",
+      "",
+      "Some unrelated explanation prose line that should reset activeUnfencedPath.",
+      "",
+      "<<<<<<< SEARCH",
+      "ORPHAN = 1",
+      "=======",
+      "ORPHAN = 2",
+      ">>>>>>> REPLACE",
+    ].join("\n");
+    const parsedPatches = extractFencedPatchBlocks(unfencedCrosstalkMd);
+    assert.equal(parsedPatches.length, 1);
+    assert.equal(parsedPatches[0].relativePath, "src/foo.py");
+    assert.equal(parsedPatches[0].language, "python");
+    assert.equal(parsedPatches[0].hunks.length, 1);
+
+    // 4. computeSimpleLineDelta handles CRLF-only change (empty oldMid/newMid) cleanly without fallback header noise
+    const crlfOnlyDelta = computeSimpleLineDelta("a\r\nb\r\n", "a\nb\n", "src/eol.ts");
+    assert.equal(crlfOnlyDelta.addedLines, 0);
+    assert.equal(crlfOnlyDelta.removedLines, 0);
+    assert.equal(crlfOnlyDelta.patch, "");
+
+    // 5. applyStagedFiles normalizes mixed LF/CRLF full-file replacement to pure CRLF when target uses CRLF
+    const toolRoot = createTempToolRoot();
+    try {
+      const paths = buildPaths(toolRoot);
+      const ws = path.join(tmp, "ws-crlf");
+      fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+      fs.writeFileSync(path.join(ws, "src", "mixed.ts"), "export const a = 1;\r\nexport const b = 2;\r\n", "utf8");
+      materializeAndAuditOutput({
+        paths,
+        taskId: "ts-r2-crlf",
+        goal: "Update mixed.ts",
+        taskType: "code",
+        requestedMode: "auto",
+        actualMode: "chat",
+        workspaceRoot: ws,
+        extractFiles: true,
+        askResult: {
+          accountId: "default",
+          conversationId: "conv-crlf",
+          conversationUrl: "https://gemini.google.com/app/conv-crlf",
+          mode: "chat",
+          text: [
+            "## Executive Summary",
+            "- Updated `src/mixed.ts`.",
+            "",
+            "```ts file:src/mixed.ts",
+            "export const a = 10;\r\nexport const b = 20;\nexport const c = 30;",
+            "```",
+          ].join("\n"),
+          markdownSource: "clipboard_hook",
+          media: [],
+          durationMs: 1000,
+        },
+      });
+      const res = applyStagedFiles({
+        paths,
+        taskId: "ts-r2-crlf",
+        workspaceRoot: ws,
+        dryRun: false,
+      });
+      assert.equal(res.appliedCount, 1);
+      const out = fs.readFileSync(path.join(ws, "src", "mixed.ts"), "utf8");
+      assert.equal(out.includes("\r\n"), true);
+      assert.equal(out.replace(/\r\n/g, "").includes("\n"), false);
+    } finally {
+      fs.rmSync(toolRoot, { recursive: true, force: true });
+    }
+
+    // 6. selectors.json prioritizes Copy response before generic Copy & chrome-manager hooks DOM copy events
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "config", "selectors.json"), "utf8")) as {
+      copyResponseButton: string[];
+      uploadMenuButton: string[];
+    };
+    const respIdx = selectors.copyResponseButton.findIndex((s) => /Copy response/i.test(s));
+    const bareIdx = selectors.copyResponseButton.findIndex((s) => s === "button[aria-label='Copy']");
+    assert.ok(respIdx >= 0 && bareIdx > respIdx);
+    assert.ok(selectors.uploadMenuButton.some((s) => /Attach|附件|Add to/i.test(s)));
+    const chromeSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "chrome-manager.ts"), "utf8");
+    assert.match(chromeSrc, /addEventListener\(['"]copy['"]/);
+
+    // 7. Continued Task conversations skip missing top-left model picker without throwing SELECTOR_FAILED
+    assert.equal(
+      shouldSkipModelSelectionOnContinuedTask({
+        hasModelRequest: true,
+        isContinuedConversation: true,
+        mode: "task",
+        hasVisibleModelPicker: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldSkipModelSelectionOnContinuedTask({
+        hasModelRequest: true,
+        isContinuedConversation: true,
+        mode: "task",
+        hasVisibleModelPicker: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSkipModelSelectionOnContinuedTask({
+        hasModelRequest: true,
+        isContinuedConversation: false,
+        mode: "task",
+        hasVisibleModelPicker: false,
+      }),
+      false,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cli: tokensave-run --help returns usage instead of throwing", async () => {
+  const cliMod = await import("../src/cli.js");
+  const r = cliMod.parseTokensaveRunArgs(["--help"]);
+  assert.equal(r.help, true);
+  assert.ok(String(r.usage).includes("tokensave-run"));
+});
+
+test("deep-fix: compiled daemon-client has no antivirus launcher patterns, reaper recovers tasks, ROI gates and brief work", async () => {
+  const distClient = fs.readFileSync(path.resolve(process.cwd(), "dist", "src", "daemon-client.js"), "utf8");
+  for (const bad of ["wscript", "schtasks", "Win32_Process", "ExecutionPolicy"]) {
+    assert.equal(distClient.includes(bad), false, `dist/src/daemon-client.js must not contain ${bad}`);
+  }
+
+  // 1. Restart reaper: tokensave task with conversationId -> recovering; without -> failed
+  const daemonMod = await import("../src/daemon.js");
+  const tasks: Record<string, any> = {
+    t1: { id: "t1", type: "tokensave", status: "running", conversationId: "conv-abc", updatedAt: "" },
+    t2: { id: "t2", type: "tokensave", status: "running", updatedAt: "" },
+    t3: { id: "t3", type: "tokensave", status: "queued", conversationId: "conv-q", updatedAt: "" },
+  };
+  const rec = daemonMod.reapInterruptedTasks(tasks, "2026-12-03T16:00:00Z");
+  assert.deepEqual(rec, ["t1"]);
+  assert.equal(tasks.t1.status, "recovering");
+  assert.equal(tasks.t2.status, "failed");
+  assert.equal(tasks.t3.status, "failed");
+
+  // 2. Classify ROI gates: interactive local GUI/unittest -> native_agy; red-zone heavy code -> ttlRisk
+  const orch = await import("../src/tokensave-orchestrator.js");
+  const interactivePlan = orch.classifyTokenSaveSuite({
+    goal: "修复 GUI 按钮样式并跑单测验证",
+  });
+  assert.equal(interactivePlan.recommendedSuite, "native_agy");
+  assert.equal(interactivePlan.reason, "interactive_local_iteration_offload_inverts_roi");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-roi-deepfix-"));
+  try {
+    const brainRoot = path.join(tmp, "brain");
+    const convId = "conv-red-zone";
+    const logsDir = path.join(brainRoot, convId, ".system_generated", "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-03T10:00:00Z" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "2026-12-03T10:01:00Z", input_tokens: 10000, cache_read_tokens: 160000, output_tokens: 500 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "2026-12-03T10:08:00Z", input_tokens: 180000, cache_read_tokens: 0, output_tokens: 300 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "2026-12-03T10:12:00Z", input_tokens: 12000, cache_read_tokens: 170000, output_tokens: 9000 }),
+        JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-03T10:20:00Z" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const redPlan = orch.classifyTokenSaveSuite({
+      goal: "重构整个后端架构模块并生成多文件补丁",
+      conversationId: convId,
+      brainRoot,
+    });
+    assert.equal(redPlan.cacheZone, "red");
+    assert.equal(redPlan.cacheAction, "compact_first_or_native");
+    assert.ok(redPlan.ttlRisk && redPlan.ttlRisk.expectedWebWaitSec > 300);
+    assert.equal(redPlan.recommendedSuite, "native_agy");
+
+    // 3. computeTokenSaveRoi segmentation & honestNetEst
+    const roi = orch.computeTokenSaveRoi({
+      taskId: "ts-test",
+      conversationIds: [convId],
+      submittedAt: "2026-12-03T10:02:00Z",
+      completedAt: "2026-12-03T10:10:00Z",
+      offloadedInputTokensEst: 50000,
+      offloadedOutputTokensEst: 5000,
+      brainRoot,
+    });
+    assert.equal(roi.preWeb.turns, 1);
+    assert.equal(roi.wait.turns, 1);
+    assert.equal(roi.wait.coldWakeups, 1);
+    assert.equal(roi.postWeb.turns, 1);
+    assert.equal(roi.postWeb.out, 9000);
+    assert.equal(roi.verdict, "inverted");
+    assert.ok(roi.honestNetEst < 0);
+    assert.ok(roi.warnings.some((w: string) => w.includes("postWeb 输出")));
+
+    // 4. Digest stagedSummary <= 400 chars & web_side_only ledger scope
+    const tsMod = await import("../src/tokensave.js");
+    const stMod = await import("../src/storage.js");
+    const paths = stMod.buildPaths(tmp);
+    const digest = tsMod.materializeAndAuditOutput({
+      paths,
+      taskId: "ts-sum",
+      goal: "generate hello",
+      taskType: "code",
+      requestedMode: "auto",
+      actualMode: "chat",
+      routeReason: "test",
+      extractFiles: true,
+      askResult: {
+        accountId: "acc1",
+        mode: "chat",
+        conversationId: "c1",
+        conversationUrl: "https://gemini.google.com/app/c1",
+        text: "```ts file=src/hello.ts\nexport function hello() {\n  return 42;\n}\n```\n",
+        markdownSource: "dom_fallback",
+        media: [],
+        durationMs: 1000,
+      },
+    });
+    assert.equal(digest.tokenLedger.scope, "web_side_only");
+    assert.equal(digest.tokenLedger.honestNetRequires, "tokensave-roi");
+    assert.ok(Array.isArray(digest.stagedSummary) && digest.stagedSummary.length === 1);
+    assert.ok(digest.stagedSummary[0].summary.length <= 400);
+
+    // 5. tokensave-brief & top-level --help exit 0
+    const cliMod = await import("../src/cli.js");
+    const brief = cliMod.buildTokensaveBrief([
+      "--task-type", "code",
+      "--context-path", tmp,
+      "--workspace", tmp,
+      "--goal", "do thing",
+    ]);
+    assert.ok(brief.includes("tokensave-run"));
+    assert.ok(brief.includes("tokensave-apply"));
+    assert.ok(brief.includes("tokensave-roi"));
+    assert.ok(brief.length <= 6000);
+
+    const cliDist = path.resolve(process.cwd(), "dist", "src", "cli.js");
+    const helpRes = spawnSync(process.execPath, [cliDist, "--help"], {
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+    });
+    assert.equal(helpRes.status, 0);
+    assert.ok((helpRes.stdout || "").includes("tokensave-brief"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

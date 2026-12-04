@@ -13,7 +13,7 @@ import {
 import {
   assertSafeVerifyCommand,
   runGitSafe,
-  writeTextAtomic,
+  writeBufferAtomic,
 } from "./tokensave.js";
 import {
   BridgeError,
@@ -218,6 +218,15 @@ export function classifyTokenSaveSuite(options: {
       goal,
     );
   const wantsHeavyGen = /重构|开发.*工具|搭建|编写.*模块|长文|方案设计|迁移|批量改写|分析整个/i.test(goal);
+  // Interactive local iteration (UI/DOM/CSS tweaks verified by local unit tests): offloading means the
+  // same work is done 3x (pre-read, Web, post-read rewrite) plus cold-cache tax -> ROI inverts.
+  const wantsInteractiveLocal =
+    /单测|unittest|pytest|DOM|ID ?契约|样式|排版|GUI|前端|css|按钮|交互|界面/i.test(goal) &&
+    /修|改|调整|优化|fix|tweak/i.test(goal) &&
+    !wantsReadonlyAudit &&
+    !wantsReview &&
+    !wantsHandoff &&
+    ctxSignals.mediaCount < 2;
 
   let archetype: TokenSaveArchetype = "code_tool";
   if (wantsOffice) archetype = "office_doc_dd";
@@ -270,6 +279,10 @@ export function classifyTokenSaveSuite(options: {
       suggestedParams.pack_zip = "auto";
       warnings.push("目标工作区不是 Git 仓库，已自动改走主模式 analyze + pack_zip=auto（避免 MK2 git 报错）。");
     }
+  } else if (wantsInteractiveLocal) {
+    recommendedSuite = "native_agy";
+    reason = "interactive_local_iteration_offload_inverts_roi";
+    warnings.push("交互式 UI/单测迭代任务：本地 batch_search + 局部 read_file + apply_edits + 单测通常 10~15 轮即可完成，外包会三重读取并缴冷缓存税，实测净收益为负。");
   } else if (archetype === "quick_qa") {
     recommendedSuite = "native_agy";
     reason = "lightweight_task_below_offload_breakeven";
@@ -338,10 +351,36 @@ export function classifyTokenSaveSuite(options: {
     );
   }
 
+  // Prompt-cache TTL gate: a long Web wait (>5 min) makes every wake-up re-ingest the full AGY context cold.
+  // Keep read-only audits on main + spawn_fresh_subagent_with_mk1 (one-way high-ROI offload); gate heavy code/goal loops.
+  let ttlRisk: TokenSaveAutoPlan["ttlRisk"];
+  if (recommendedSuite !== "native_agy" && recommendedSuite !== "mk1") {
+    const expectedWebWaitSec = estimateWebWaitSec(
+      suggestedTaskType,
+      suggestedParams.pack_zip === "auto" || ctxSignals.hasDir,
+      recommendedSuite === "goal",
+    );
+    if (expectedWebWaitSec > 300 && cacheZone !== "green") {
+      ttlRisk = { expectedWebWaitSec, coldReingestTokensEst: currentContextTokens ?? 0 };
+      if (!wantsReadonlyAudit) {
+        cacheAction = "compact_first_or_native";
+      }
+      warnings.push(
+        `预计 Web 等待约 ${Math.round(expectedWebWaitSec / 60)} 分钟，超过 Prompt Cache 约 5 分钟寿命：醒来将冷重灌约 ${Math.round((currentContextTokens ?? 0) / 1000)}k。请先 /compact 再发车，或直接本地完成；发车后结束本轮并用 schedule 唤醒，禁止阻塞轮询。`,
+      );
+      if (cacheZone === "red" && (recommendedSuite === "main" || recommendedSuite === "goal") && !wantsVisual && !wantsReadonlyAudit) {
+        recommendedSuite = "native_agy";
+        reason = `${reason}|red_zone_ttl_risk_native`;
+      }
+    }
+  }
+
   // JIT Constraint Injection & Deterministic Command Template (saves ~70% static SKILL.md tokens without losing safety)
   const constraints: string[] = [
     "禁止在 AGY 本地预先 read_file 大文件/源码/多张截图；仅传递路径交由 daemon 打包（0 AGY 输入 Token）。",
     "返回结果保持 compact 摘要，严禁将 savedReportPath 全文复贴到聊天。",
+    "严禁全量 read_file staged/ 与 report.md 或手工重写 Web 产物：只看 stagedSummary / tokensave-section，再 tokensave-apply --dry-run -> --apply；不对就把问题反馈给 Web 重跑。",
+    "收尾必须跑 tokensave-roi 核算真实 AGY 开销；tokenLedger.netAgyTokensSavedEst 仅为 Web 侧账面数。",
   ];
   if (recommendedSuite === "main") {
     if (suggestedTaskType === "visual_qa" || ctxSignals.mediaCount >= 2) {
@@ -396,6 +435,7 @@ export function classifyTokenSaveSuite(options: {
     ...(currentContextTokens !== undefined ? { currentContextTokens } : {}),
     cacheZone,
     cacheAction,
+    ...(ttlRisk ? { ttlRisk } : {}),
     isGitRepo: gitInfo.isGitRepo,
     ...(gitInfo.isGitRepo ? { gitChangedLines: gitInfo.changedLines } : {}),
     ...(ctxSignals.mediaCount > 0 ? { mediaFileCount: ctxSignals.mediaCount } : {}),
@@ -403,6 +443,159 @@ export function classifyTokenSaveSuite(options: {
     ...(Object.keys(suggestedParams).length > 0 ? { suggestedParams } : {}),
     constraints,
     ...(commandTemplate ? { commandTemplate } : {}),
+    warnings,
+  };
+}
+
+/**
+ * Rough Web wall-clock by task shape (empirical from 30d8b257: Task+ZIP 6~16 min, goal rounds 10~27 min).
+ */
+export function estimateWebWaitSec(
+  taskType: TokenSaveTaskType | undefined,
+  heavyBundle: boolean,
+  goalLoop: boolean,
+): number {
+  if (goalLoop) return 900;
+  const base: Record<string, number> = {
+    code: 420,
+    review: 300,
+    analyze: 240,
+    draft: 300,
+    research: 600,
+    visual_qa: 180,
+    summarize: 150,
+    transform: 180,
+    handoff: 60,
+    general: 120,
+  };
+  const t = base[taskType ?? "analyze"] ?? 240;
+  return heavyBundle ? Math.round(t * 1.5) : t;
+}
+
+export interface TokenSaveRoiSegment {
+  turns: number;
+  freshIn: number;
+  cacheRead: number;
+  out: number;
+  coldWakeups: number;
+}
+
+export interface TokenSaveRoiReport {
+  taskId?: string;
+  submittedAt: string;
+  completedAt: string;
+  conversations: string[];
+  preWeb: TokenSaveRoiSegment;
+  wait: TokenSaveRoiSegment;
+  postWeb: TokenSaveRoiSegment;
+  offloadedInputTokensEst: number;
+  offloadedOutputTokensEst: number;
+  agyCostEst: number;
+  honestNetEst: number;
+  formula: string;
+  verdict: "saved" | "inverted";
+  warnings: string[];
+}
+
+function emptySeg(): TokenSaveRoiSegment {
+  return { turns: 0, freshIn: 0, cacheRead: 0, out: 0, coldWakeups: 0 };
+}
+
+/**
+ * Honest TokenSave ledger from AGY compact transcripts (main + optional subagents), split into
+ * pre-Web / wait / post-Web windows around the Web task lifetime. Zero model tokens.
+ */
+export function computeTokenSaveRoi(options: {
+  conversationIds: string[];
+  submittedAt: string;
+  completedAt: string;
+  offloadedInputTokensEst: number;
+  offloadedOutputTokensEst: number;
+  brainRoot?: string;
+  taskId?: string;
+}): TokenSaveRoiReport {
+  const t0 = Date.parse(options.submittedAt);
+  const t1 = Date.parse(options.completedAt);
+  if (!Number.isFinite(t0) || !Number.isFinite(t1)) {
+    throw new BridgeError("INVALID_INPUT", "tokensave-roi 需要有效的任务 submittedAt/completedAt 时间。");
+  }
+  const root = path.resolve(options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity", "brain"));
+  const pre = emptySeg();
+  const wait = emptySeg();
+  const post = emptySeg();
+  const warnings: string[] = [];
+  const used: string[] = [];
+  for (const rawId of options.conversationIds) {
+    const id = rawId.trim();
+    if (!id || id.includes("..") || /[\\/:*?"<>|]/.test(id)) continue;
+    const tp = path.join(root, sanitizeSegment(id), ".system_generated", "logs", "transcript.jsonl");
+    if (!fs.existsSync(tp)) {
+      warnings.push(`transcript 不存在: ${id}`);
+      continue;
+    }
+    used.push(id);
+    const recs: Array<{ type: string; at: number; inp: number; cache: number; out: number }> = [];
+    for (const line of readTextUtf8Sig(tp).split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let r: Record<string, unknown>;
+      try {
+        r = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const at = Date.parse(String(r.created_at ?? ""));
+      if (!Number.isFinite(at)) continue;
+      recs.push({
+        type: String(r.type ?? ""),
+        at,
+        inp: Number(r.input_tokens || 0),
+        cache: Number(r.cache_read_tokens || 0),
+        out: Number(r.output_tokens || 0),
+      });
+    }
+    // pre-window starts at the last user input before submission; post-window ends at next user input
+    let preStart = -Infinity;
+    let postEnd = Infinity;
+    for (const r of recs) {
+      if (r.type !== "USER_INPUT") continue;
+      if (r.at <= t0) preStart = r.at;
+      else if (r.at > t1 && r.at < postEnd) postEnd = r.at;
+    }
+    for (const r of recs) {
+      if (r.type !== "PLANNER_RESPONSE") continue;
+      const seg = r.at >= preStart && r.at < t0 ? pre : r.at >= t0 && r.at <= t1 ? wait : r.at > t1 && r.at < postEnd ? post : null;
+      if (!seg) continue;
+      seg.turns += 1;
+      seg.freshIn += r.inp;
+      seg.cacheRead += r.cache;
+      seg.out += r.out;
+      if (r.cache === 0 && r.inp > 20_000) seg.coldWakeups += 1;
+    }
+  }
+  const segCost = (s: TokenSaveRoiSegment) => s.freshIn + Math.round(s.cacheRead * 0.1) + 4 * s.out;
+  const agyCostEst = segCost(pre) + segCost(wait) + segCost(post);
+  const offloaded = options.offloadedInputTokensEst + options.offloadedOutputTokensEst;
+  const honestNetEst = offloaded - agyCostEst;
+  if (post.out > options.offloadedOutputTokensEst && options.offloadedOutputTokensEst > 0) {
+    warnings.push(`postWeb 输出 ${post.out} > Web 输出估算 ${options.offloadedOutputTokensEst}：AGY 在重写 Web 产物，应停止外包或只用 apply。`);
+  }
+  if (wait.coldWakeups + post.coldWakeups > 0) {
+    warnings.push(`检测到 ${wait.coldWakeups + post.coldWakeups} 次冷缓存唤醒：等待期间请结束 turn 并用 schedule，或先 /compact。`);
+  }
+  return {
+    ...(options.taskId ? { taskId: options.taskId } : {}),
+    submittedAt: options.submittedAt,
+    completedAt: options.completedAt,
+    conversations: used,
+    preWeb: pre,
+    wait,
+    postWeb: post,
+    offloadedInputTokensEst: options.offloadedInputTokensEst,
+    offloadedOutputTokensEst: options.offloadedOutputTokensEst,
+    agyCostEst,
+    honestNetEst,
+    formula: "agyCost = Σ(freshIn + 0.1*cacheRead + 4*out) over preWeb/wait/postWeb; honestNet = offloadedIn + offloadedOut - agyCost",
+    verdict: honestNetEst >= 0 ? "saved" : "inverted",
     warnings,
   };
 }
@@ -531,7 +724,7 @@ export function snapshotGoalBaselineFiles(
     const targetAbs = assertInsideBaseDir(state.workspaceRoot, path.join(state.workspaceRoot, normRel));
     if (fs.existsSync(targetAbs) && fs.statSync(targetAbs).isFile()) {
       const backupPath = assertInsideBaseDir(state.baselineDir, path.join(state.baselineDir, normRel));
-      writeTextAtomic(backupPath, fs.readFileSync(targetAbs, "utf8"));
+      writeBufferAtomic(backupPath, fs.readFileSync(targetAbs));
       state.baselineFiles[normRel] = { existedBefore: true, backupPath };
     } else {
       state.baselineFiles[normRel] = { existedBefore: false };
@@ -557,7 +750,7 @@ export function rollbackGoalBaseline(
   for (const [relPath, entry] of Object.entries(state.baselineFiles)) {
     const targetAbs = assertInsideBaseDir(state.workspaceRoot, path.join(state.workspaceRoot, relPath));
     if (entry.existedBefore && entry.backupPath && fs.existsSync(entry.backupPath)) {
-      writeTextAtomic(targetAbs, fs.readFileSync(entry.backupPath, "utf8"));
+      writeBufferAtomic(targetAbs, fs.readFileSync(entry.backupPath));
       restoredCount += 1;
     } else if (!entry.existedBefore && fs.existsSync(targetAbs)) {
       fs.unlinkSync(targetAbs);

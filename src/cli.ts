@@ -4,10 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectBrowserExecutable } from "./browser-finder.js";
 import { DaemonClient } from "./daemon-client.js";
-import { buildPaths, loadConfig, loadSelectors, readTextUtf8Sig, writeJsonAtomic } from "./storage.js";
+import { buildPaths, loadConfig, loadSelectors, readTextUtf8Sig, StateStore, writeJsonAtomic } from "./storage.js";
 import { buildTranscriptHandoff, writeTextAtomic } from "./tokensave.js";
 import {
   classifyTokenSaveSuite,
+  computeTokenSaveRoi,
   getGoalState,
   initGoalState,
   recordGoalRound,
@@ -16,6 +17,66 @@ import {
   stopGoalState,
 } from "./tokensave-orchestrator.js";
 import { BridgeError } from "./types.js";
+
+const ROI_USAGE =
+  "用法: node cli.mjs tokensave-roi --task-id <id> --conversation-id <主AGY会话ID> [--conversation-id <子代理会话ID> ...] [--brain-root <dir>]。按任务生命周期切 preWeb/wait/postWeb 统计 AGY 真实开销并给出 honestNetEst。";
+
+const TOP_HELP = [
+  "gemini-web-bridge CLI (node cli.mjs <command> --help 查看子命令参数)",
+  "  doctor | status | accounts | refresh [stale|all|account] | login [account] [label] | capabilities [account]",
+  "  tokensave-brief     生成可直接粘贴的子代理 brief（绝对路径命令 + 铁律），免读 SKILL/源码",
+  "  tokensave-classify  0-token 路由：是否外包、TTL 缓存风险、命令模板",
+  "  tokensave-run       提交 Web 任务（--context-path 零预读）",
+  "  tokensave-status    查询/等待任务 (--task-id <id> --wait)",
+  "  tokensave-harvest   零配额回收超时/中断任务",
+  "  tokensave-section   按标题取报告片段（勿全量 read_file report.md）",
+  "  tokensave-apply     --dry-run 预览 diffstat -> --apply --verify-cmd 落盘",
+  "  tokensave-roi       基于 transcript 的真实 AGY 开销与 honestNet",
+  "  tokensave-handoff | tokensave-goal <init|snapshot|record|status|rollback|stop> | stop [--drain|--force]",
+].join("\n");
+
+function cliSelfCommand(): string {
+  const entry = process.argv[1] ? path.resolve(process.argv[1]) : fileURLToPath(import.meta.url);
+  return `node "${entry}"`;
+}
+
+/**
+ * Paste-ready subagent brief: absolute-path commands + iron rules, so fresh subagents never rediscover
+ * the CLI by reading SKILL.md / reference.md / cli sources (13~17 wasted lookups per run in 30d8b257).
+ */
+export function buildTokensaveBrief(args: string[]): string {
+  let taskType = "code";
+  let goal = "<单行目标>";
+  let workspace = "<repo>";
+  const ctx: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const tk = args[i];
+    if (tk === "--task-type") taskType = String(args[++i] || taskType);
+    else if (tk === "--goal") goal = String(args[++i] || goal);
+    else if (tk === "--workspace" || tk === "--workspace-root") workspace = path.resolve(String(args[++i] || workspace));
+    else if (tk === "--context-path") ctx.push(path.resolve(String(args[++i] || "")));
+  }
+  const cli = cliSelfCommand();
+  const ctxFlags = (ctx.length > 0 ? ctx : ["<path>"]).map((p) => `--context-path "${p}"`).join(" ");
+  const ext = taskType === "code" ? " --extract-files" : "";
+  const goalQ = goal.replace(/'/g, "''");
+  return [
+    "## TokenSave 子代理执行卡（勿读 SKILL.md / reference.md / cli 源码，命令已全部给出）",
+    "1. 发车（禁止先 read_file 上下文文件，交给 daemon 0-token 打包）:",
+    `   ${cli} tokensave-run --task-type ${taskType} --pack-zip auto${ext} ${ctxFlags} --workspace "${workspace}" --async --goal '${goalQ}'`,
+    "2. 等待（结束本轮 + schedule 唤醒，勿阻塞轮询）:",
+    `   ${cli} tokensave-status --task-id <id> --wait`,
+    "   超时/中断/recovering: 先 " + `${cli} tokensave-harvest --task-id <id>` + "，禁止重新 tokensave-run。",
+    "3. 收尾（禁止 read_file staged/ 与 report.md，禁止手工重写 Web 产物）:",
+    `   ${cli} tokensave-section --task-id <id> --heading "<关键词>"   # 仅按需取片段`,
+    `   ${cli} tokensave-apply --task-id <id> --workspace "${workspace}" --dry-run`,
+    `   ${cli} tokensave-apply --task-id <id> --workspace "${workspace}" --apply --verify-cmd "<测试命令>"`,
+    "   校验失败：只修 outputTail 指出的 1~2 处；大面积错误把 outputTail 反馈给 Web 重跑。",
+    "4. 核算（交付时附 honestNetEst 与 verdict）:",
+    `   ${cli} tokensave-roi --task-id <id> --conversation-id <本子代理会话ID>`,
+    "5. 交付：只回报 3~5 条要点 + verify 退出码 + ROI，不要粘贴报告全文。",
+  ].join("\n");
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -415,6 +476,13 @@ export function parseTokensaveRunArgs(rawArgs: string[]): Record<string, unknown
       case "--quiet":
         overrides.quiet = true;
         break;
+      case "--help":
+      case "-h":
+        return {
+          help: true,
+          usage:
+            "用法: node cli.mjs tokensave-run --task-type <chat|task|visual_qa|...> --goal '<目标>' --context-path <文件或目录> [--pack-zip] [--git-diff-repo <repo> --git-diff-mode <mode>] [--output <path>] [--workspace <repo>] [--mode <chat|task>] [--model <m>] [--max-wait-sec 960] [--async] [--quiet] [--payload <file.json>] [--help]。零预读: 主代理直接传 --context-path, 不要先 read_file; 返回后用 tokensave-section/tokensave-harvest 看摘要, 再 tokensave-apply --dry-run 后 --apply。",
+        };
       case "--project-session": {
         const nextVal = args[i + 1];
         if (nextVal && !nextVal.startsWith("--")) {
@@ -710,6 +778,10 @@ function loadProjectSessions(sessionsPath: string): Record<string, { conversatio
 export async function main(): Promise<void> {
   const restArgs = expandEqFlags(process.argv.slice(2));
   const [command = "doctor", arg1, arg2] = restArgs;
+  if (command === "--help" || command === "-h" || command === "help") {
+    console.log(TOP_HELP);
+    return;
+  }
   const client = new DaemonClient();
 
   if (command === "doctor") {
@@ -784,6 +856,10 @@ export async function main(): Promise<void> {
 
   if (command === "tokensave-run") {
     const body = parseTokensaveRunArgs(restArgs.slice(1));
+    if (body.help === true) {
+      console.log(String(body.usage || ""));
+      return;
+    }
     const paths = buildPaths();
     const projectSessionsPath = path.join(paths.dataDir, "project-sessions.json");
     const projectKey = resolveProjectSessionKey(body);
@@ -874,6 +950,15 @@ export async function main(): Promise<void> {
           lastHeartbeatAt = Date.now();
         }
       }
+      if (res.status === "running" || res.status === "queued" || res.status === "recovering") {
+        // Poll budget exhausted but the task is alive: not a failure. Hand back a resume command.
+        res = {
+          ...res,
+          status: "running",
+          resume: `node cli.mjs tokensave-status --task-id ${taskId} --wait`,
+          hint: "任务仍在运行（非失败）：请结束本轮并用 schedule 定时唤醒后执行 resume，勿重跑 tokensave-run。",
+        };
+      }
     }
 
     if (projectKey && res.status === "completed") {
@@ -890,6 +975,48 @@ export async function main(): Promise<void> {
     if (res.ok === false || res.status === "failed" || res.status === "need_auth") {
       process.exitCode = 1;
     }
+    return;
+  }
+
+  if (command === "tokensave-roi") {
+    const rArgs = restArgs.slice(1);
+    let taskId = "";
+    const convIds: string[] = [];
+    let brainRoot: string | undefined;
+    for (let i = 0; i < rArgs.length; i += 1) {
+      const tk = rArgs[i];
+      if (tk === "--task-id") taskId = String(rArgs[++i] || "");
+      else if (tk === "--conversation-id") convIds.push(String(rArgs[++i] || ""));
+      else if (tk === "--brain-root") brainRoot = String(rArgs[++i] || "");
+      else if (tk === "--help" || tk === "-h") {
+        console.log(ROI_USAGE);
+        return;
+      } else throw new BridgeError("INVALID_INPUT", `tokensave-roi 不支持的参数: ${tk}。${ROI_USAGE}`);
+    }
+    if (!taskId || convIds.length === 0) throw new BridgeError("INVALID_INPUT", ROI_USAGE);
+    const paths = buildPaths();
+    const config = loadConfig(paths);
+    const task = new StateStore(paths, config.defaultAccount).getSnapshot().tasks[taskId];
+    if (!task) throw new BridgeError("INVALID_INPUT", `任务不存在: ${taskId}`);
+    const ledger = task.tokenSave?.tokenLedger;
+    const report = computeTokenSaveRoi({
+      taskId,
+      conversationIds: convIds,
+      submittedAt: task.createdAt,
+      completedAt: task.updatedAt,
+      offloadedInputTokensEst: ledger?.offloadedInputTokensEst ?? 0,
+      offloadedOutputTokensEst: ledger?.offloadedOutputTokensEst ?? 0,
+      brainRoot,
+    });
+    const roiDir = path.join(paths.dataDir, "roi");
+    fs.mkdirSync(roiDir, { recursive: true });
+    writeJsonAtomic(path.join(roiDir, `${taskId.replace(/[^\w.-]/g, "_")}.json`), report);
+    console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+    return;
+  }
+
+  if (command === "tokensave-brief") {
+    console.log(buildTokensaveBrief(restArgs.slice(1)));
     return;
   }
 
@@ -1122,7 +1249,7 @@ export async function main(): Promise<void> {
       while (Date.now() < deadline) {
         const task = res.task as Record<string, unknown> | undefined;
         const st = typeof task?.status === "string" ? task.status : "";
-        if (st !== "running" && st !== "queued") break;
+        if (st !== "running" && st !== "queued" && st !== "recovering") break;
         if (!opts.quiet && (lastHeartbeatAt === 0 || Date.now() - lastHeartbeatAt >= 30_000)) {
           const elapsed = Math.round((Date.now() - startedAtMs) / 1000);
           process.stderr.write(

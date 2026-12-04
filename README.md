@@ -1,4 +1,4 @@
-﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.4.1
+﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.3.0
 
 An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, Pro-first smart routing, quota cooldown failover, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
 
@@ -40,20 +40,8 @@ After installation, Antigravity automatically discovers `~/.gemini/config/plugin
 
 ---
 
-## Key Engineering Highlights (v1.4.0)
+## Key Engineering Highlights (v1.3.0)
 
-- **Liveness-Aware Dual-Clock Timeout & Zero-Quota `tokensave-harvest` Recovery (New in v1.4.0)**:
-  - Replaces rigid 300s fixed wall-clocks with a dual-clock watchdog: **idle-stall detection** (aborts dead generations after 150s–240s of zero text/thinking-step progress) paired with **dynamic hard ceilings** scaled by workload (360s Chat, 600s Task, 720s heavy ZIP, 900s Deep Research).
-  - Live `stderr` heartbeats now stream real progress (`[tokensave] task=... status=running phase=streaming chars=14200 steps=5 elapsed=212s`).
-  - If an extreme timeout still occurs *after* navigating to `/app/<id>`, the task preserves `recoverableConversationUrl` and **`cli.mjs tokensave-harvest --task-id <id>`** (or `--conversation-id <id>`) retrieves the finished report & artifacts at **0 extra `4 Neon` quota**.
-- **DOM-Level Download Hygiene & Active-Task Shutdown Guard (New in v1.4.0)**:
-  - Skips Gemini Web's per-code-block `Download code` buttons directly in the DOM (`code-block, .code-block, pre`) and cancels transient `gemini-code-*` downloads, eliminating spurious downloads and Chrome multi-download prompts.
-  - `POST /api/shutdown` (`cli.mjs stop`) now refuses to kill another session's live tasks (HTTP 409 `ACTIVE_TASKS_RUNNING`); use `stop --drain` for graceful drain-then-exit or `stop --force` for emergency stop.
-- **Low-Noise Packing & 0-Token Mechanical Citation Audit (New in v1.4.0)**:
-  - Directory scans automatically skip low-signal files (`.tscn`, `.tres`, `.import`, `.lock`, lockfiles, `.min.js/.css`) while still honoring explicit file paths, and warn above `40 files` / `400KB`.
-  - `auditReportCitations()` checks `file:line` references in generated reports against bundled/workspace line counts at **0 AGY tokens** (ignoring code fences) and flags out-of-range lines or missing files in `citationAudit.suspects`.
-- **Unified CLI Contract (New in v1.4.0)**:
-  - All CLI subcommands support `--flag=value`, `tokensave-status` supports positional `<id>`, `--task-id`, and `--wait` (re-attaching to live heartbeats), and failed commands consistently exit with non-zero status.
 - **Five Code-Enforced Safety Iron Gates**:
   1. **Path & Whitelist Jail**: `allowedPaths` directory whitelist + hard block on `.git/`, `.env*`, keys, and secrets.
   2. **Anti-Truncation & Anti-Test-Tampering**: Blocks `>50%` suspicious deletions (`SUSPICIOUS_DELETION`) and net reduction of test/assertion counts (`TEST_TAMPERING`).

@@ -40,7 +40,10 @@ export interface TokenSaveAutoPlan {
     | "direct"
     | "prefer_speed_and_compact_after"
     | "compact_or_mk1_before_heavy"
-    | "spawn_fresh_subagent_with_mk1";
+    | "spawn_fresh_subagent_with_mk1"
+    | "compact_first_or_native";
+  /** Prompt-cache TTL risk: Web wait > ~5 min re-ingests the whole AGY context cold on wake-up. */
+  ttlRisk?: { expectedWebWaitSec: number; coldReingestTokensEst: number };
   isGitRepo: boolean;
   gitChangedLines?: number;
   mediaFileCount?: number;
@@ -245,6 +248,7 @@ export type TaskStatus =
   | "awaiting_confirmation"
   | "completed"
   | "failed"
+  | "recovering"
   | "need_auth";
 
 export interface MediaAsset {
@@ -357,6 +361,9 @@ export interface TokenSaveLedger {
   netAgyTokensSavedEst: number;
   roiRatio: number;
   belowBreakEven: boolean;
+  /** Web-side paper estimate only: excludes AGY pre-read, cold-cache wake-ups and post-Web rereads. */
+  scope?: "web_side_only";
+  honestNetRequires?: "tokensave-roi";
 }
 
 export interface TokenSaveStagedFile {
@@ -418,6 +425,7 @@ export interface TokenSaveDigest {
   jsonValid?: boolean;
   stagedDir?: string;
   stagedFiles: TokenSaveStagedFile[];
+  stagedSummary?: Array<{ relativePath: string; summary: string }>;
   downloadedDocs?: Array<{ name: string; localPath: string; bytes: number }>;
   gitDiffMeta?: TokenSaveGitDiffMeta;
   handoffMeta?: TokenSaveHandoffMeta;
@@ -436,6 +444,8 @@ export interface TokenSaveDiffEntry {
   action: "create" | "modify" | "unchanged";
   addedLines: number;
   removedLines: number;
+  kind?: "file" | "patch";
+  source?: "markdown" | "download_file" | "download_zip";
   warnings: string[];
 }
 

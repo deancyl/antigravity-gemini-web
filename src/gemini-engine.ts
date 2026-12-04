@@ -40,6 +40,105 @@ export function isTransientCodeSnippetDownloadName(filename: string): boolean {
   return TRANSIENT_GEMINI_CODE_DOWNLOAD_RE.test(path.basename(filename.trim()));
 }
 
+const DOM_FALLBACK_NOISE_LINE_RE =
+  /^(?:show thinking|hide thinking|thinking it through|working on it|complete|done|zip|download|copy|copy code|gemini said|显示思考过程|隐藏思考过程|已完成|下载|复制)$/i;
+
+const DOM_FALLBACK_TASK_STEP_RE =
+  /^(?:(?:unzipping|unpacking|extracting|inspecting|reading|analyzing|running|executing|creating|writing|editing|updating|checking|verifying|building|packaging|zipping|compressing|installing|testing|searching|listing|scanning|loading)\b.{0,180}(?:\.{3}|…)?|正在(?:解压|查看|读取|分析|检查|验证|运行|执行|创建|写入|更新|修改|修复|应用|整理|打包|压缩|安装|测试|搜索|列出|扫描|加载|构建|编译).{0,180}(?:\.{3}|…)?|(?:解压|查看|读取|分析|检查|验证|运行|执行|修改|更新|修复|编写|编辑|展示|重构|生成|应用|整理|打包|压缩|扫描|列出)(?:你的|我的|任务|代码|文件|项目|目录|补丁|测试|日志|包含|\s+).{0,180}(?:\.{3}|…)?)$/i;
+
+/**
+ * Determine whether continued Task UI hides the top-left model switcher and must keep the session-locked model.
+ */
+export function shouldSkipModelSelectionOnContinuedTask(params: {
+  hasModelRequest: boolean;
+  isContinuedConversation: boolean;
+  mode: InteractionMode;
+  hasVisibleModelPicker: boolean;
+}): boolean {
+  return (
+    params.hasModelRequest &&
+    params.isContinuedConversation &&
+    params.mode === "task" &&
+    !params.hasVisibleModelPicker
+  );
+}
+
+const DOM_FALLBACK_ARTIFACT_CARD_NAME_RE =
+  /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,120}(?:\.[a-zA-Z0-9]{1,10}|[_-][a-zA-Z0-9_.-]+)$/;
+
+/**
+ * Strip Task sandbox step chrome, download card badges (ZIP), and trailing Complete labels
+ * from dom_fallback text without mangling real Markdown prose or code blocks.
+ */
+export function sanitizeDomFallbackText(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return "";
+  const lines = normalized.split("\n");
+
+  let start = 0;
+  let skippedNoise = 0;
+  while (start < lines.length) {
+    const t = lines[start].trim();
+    if (!t) {
+      start += 1;
+      continue;
+    }
+    // Stop stripping immediately once clear Markdown body or file/patch header begins
+    if (/^#{1,6}\s+/.test(t) || /^```/.test(t) || /^<<<<<<<\s*SEARCH\b/.test(t)) {
+      break;
+    }
+    if (DOM_FALLBACK_NOISE_LINE_RE.test(t) || DOM_FALLBACK_TASK_STEP_RE.test(t)) {
+      start += 1;
+      skippedNoise += 1;
+      continue;
+    }
+    // Strip standalone artifact filename lines sandwiched inside leading Task UI chrome (e.g. "context-codebase.zip")
+    if (skippedNoise > 0 && /^[a-zA-Z0-9_.-]+\.(?:zip|md|txt|json|py|ts|js)$/i.test(t)) {
+      start += 1;
+      continue;
+    }
+    break;
+  }
+
+  let end = lines.length - 1;
+  while (end >= start) {
+    const t = lines[end].trim();
+    if (!t || DOM_FALLBACK_NOISE_LINE_RE.test(t)) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+
+  // Also strip standalone `<artifact_name>\nZIP` download card badges outside fenced code blocks
+  const sliced = lines.slice(start, end + 1);
+  const filtered: string[] = [];
+  let inFence = false;
+  for (let i = 0; i < sliced.length; i += 1) {
+    const line = sliced[i];
+    const t = line.trim();
+    if (/^(?:`{3,}|~{3,})/.test(t)) {
+      inFence = !inFence;
+      filtered.push(line);
+      continue;
+    }
+    if (!inFence && DOM_FALLBACK_ARTIFACT_CARD_NAME_RE.test(t)) {
+      let nextIdx = i + 1;
+      while (nextIdx < sliced.length && nextIdx <= i + 2 && !sliced[nextIdx].trim()) {
+        nextIdx += 1;
+      }
+      if (nextIdx < sliced.length && /^ZIP$/i.test(sliced[nextIdx].trim())) {
+        i = nextIdx;
+        continue;
+      }
+    }
+    filtered.push(line);
+  }
+
+  const cleaned = filtered.join("\n").trim();
+  return cleaned || normalized;
+}
+
 export function evaluateLivenessTimeout(params: {
   elapsedMs: number;
   idleMs: number;
@@ -1332,7 +1431,7 @@ export class GeminiEngine {
 
       if (hasNewResponse && latest) {
         const hasCopyBtn =
-          (await findFirstVisible(latest.locator, selectors.copyResponseButton, 300)) !== null;
+          (await this.findResponseCopyButton(latest.locator, selectors, 300)) !== null;
         const hasMediaAction =
           (mode === "image" || mode === "video") &&
           (await findFirstVisible(
@@ -1409,7 +1508,7 @@ export class GeminiEngine {
     if (latest && latest.count > previousCount) {
       const stopStillVisible = await isAnyVisible(page, selectors.stopButton, 300);
       const hasCopyBtn =
-        (await findFirstVisible(latest.locator, selectors.copyResponseButton, 300)) !== null;
+        (await this.findResponseCopyButton(latest.locator, selectors, 300)) !== null;
       const tailText = (await latest.locator.innerText().catch(() => "")).trim();
       if (!stopStillVisible && (hasCopyBtn || tailText.length >= 120)) {
         emitProgress("downloading", tailText.length, undefined, true);
@@ -1523,42 +1622,120 @@ export class GeminiEngine {
     return true;
   }
 
+  /**
+   * Locate the response-level Copy button at the bottom of latestResponse,
+   * strictly excluding per-code-block "Copy code" buttons and thinking-step UI buttons.
+   */
+  private async findResponseCopyButton(
+    latestResponse: Locator,
+    selectors: SelectorsConfig,
+    timeoutMs = 1500,
+  ): Promise<{ locator: Locator; selector: string } | null> {
+    const responseSpecificSelectors = selectors.copyResponseButton.filter((s) => /response|回答/i.test(s));
+    const fallbackCopySelectors = selectors.copyResponseButton.filter((s) => !/response|回答/i.test(s));
+    const orderedSelectors = [...responseSpecificSelectors, ...fallbackCopySelectors];
+
+    const deadline = Date.now() + Math.max(150, timeoutMs);
+    while (true) {
+      for (const selector of orderedSelectors) {
+        try {
+          const all = latestResponse.locator(selector);
+          const count = await all.count().catch(() => 0);
+          // Scan backwards so the response footer toolbar Copy button wins over any earlier button
+          for (let i = count - 1; i >= 0; i -= 1) {
+            const cand = all.nth(i);
+            if (!(await cand.isVisible().catch(() => false))) continue;
+            const isNonResponseCopy = await cand
+              .evaluate((el) => {
+                if (
+                  el.closest(
+                    "code-block, .code-block, [data-test-id*='code-block'], pre, spark-thinking-steps, remy-plan-pill, [data-test-id*='thinking']",
+                  )
+                ) {
+                  return true;
+                }
+                const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+                if (/^copy code\b|^复制代码/.test(aria)) return true;
+                return false;
+              })
+              .catch(() => false);
+            if (!isNonResponseCopy) {
+              return { locator: cand, selector };
+            }
+          }
+        } catch {
+          // ignore invalid or unmatched selector
+        }
+      }
+      if (Date.now() >= deadline) {
+        return null;
+      }
+      await sleep(150);
+    }
+  }
+
   private async extractMarkdownText(
     page: Page,
     latestResponse: Locator | null,
     selectors: SelectorsConfig,
   ): Promise<{ text: string; source: "clipboard_hook" | "dom_fallback" }> {
     if (latestResponse) {
-      const copyFound = await findFirstVisible(latestResponse, selectors.copyResponseButton, 1500);
+      const copyFound = await this.findResponseCopyButton(latestResponse, selectors, 2500);
       if (copyFound) {
-        try {
-          await page.evaluate(() => {
-            const w = window as unknown as Record<string, unknown>;
-            w.__GEMINI_BRIDGE_CLIPBOARD__ = null;
-            w.__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = true;
-          });
-          await copyFound.locator.click();
-          await sleep(450);
-          const captured = await page.evaluate(() => {
-            const w = window as unknown as Record<string, unknown>;
-            const val = typeof w.__GEMINI_BRIDGE_CLIPBOARD__ === "string" ? w.__GEMINI_BRIDGE_CLIPBOARD__ : null;
-            w.__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
-            return val;
-          });
-          if (captured && captured.trim()) {
-            return { text: captured.trim(), source: "clipboard_hook" };
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            await copyFound.locator.scrollIntoViewIfNeeded().catch(() => undefined);
+            await page.evaluate(() => {
+              const w = window as unknown as Record<string, unknown>;
+              w.__GEMINI_BRIDGE_CLIPBOARD__ = null;
+              w.__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = true;
+            });
+            await copyFound.locator.click();
+            let captured: string | null = null;
+            const pollDeadline = Date.now() + 1500;
+            while (Date.now() < pollDeadline) {
+              await sleep(120);
+              captured = await page.evaluate(() => {
+                const w = window as unknown as Record<string, unknown>;
+                return typeof w.__GEMINI_BRIDGE_CLIPBOARD__ === "string" ? w.__GEMINI_BRIDGE_CLIPBOARD__ : null;
+              });
+              if (captured && captured.trim()) break;
+            }
+            await page
+              .evaluate(() => {
+                (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
+              })
+              .catch(() => undefined);
+            if (captured && captured.trim()) {
+              return { text: captured.trim(), source: "clipboard_hook" };
+            }
+          } catch {
+            await page
+              .evaluate(() => {
+                (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
+              })
+              .catch(() => undefined);
           }
-        } catch {
-          await page
-            .evaluate(() => {
-              (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
-            })
-            .catch(() => undefined);
+          await sleep(250);
         }
       }
 
-      const fallback = (await latestResponse.innerText().catch(() => "")).trim();
-      return { text: fallback, source: "dom_fallback" };
+      // Clean DOM fallback: clone container and strip thinking steps / plan pills / download & action chrome
+      const strippedDomText = await latestResponse
+        .evaluate((el) => {
+          const clone = el.cloneNode(true) as HTMLElement;
+          const noiseNodes = clone.querySelectorAll(
+            "spark-thinking-steps, remy-plan-pill, [data-test-id*='thinking'], .thoughts-container, .thinking-container, message-actions, .response-footer, [data-test-id*='download'], button",
+          );
+          for (const node of Array.from(noiseNodes)) {
+            node.remove();
+          }
+          return (clone.innerText || clone.textContent || "").trim();
+        })
+        .catch(() => "");
+      const rawFallback =
+        strippedDomText || (await latestResponse.innerText().catch(() => "")).trim();
+      return { text: sanitizeDomFallbackText(rawFallback), source: "dom_fallback" };
     }
     return { text: "", source: "dom_fallback" };
   }
@@ -2149,7 +2326,27 @@ export class GeminiEngine {
 
       let activeModel: string | undefined;
       let activeThinkingLevel: ThinkingLevel | undefined;
-      if (options.model && options.model.trim()) {
+      let shouldSelectModel = Boolean(options.model && options.model.trim());
+      if (shouldSelectModel && Boolean(options.conversationId) && mode === "task") {
+        const hasVisibleModelPicker =
+          (await findFirstVisible(page, selectors.modelPickerButton, 800)) !== null;
+        if (
+          shouldSkipModelSelectionOnContinuedTask({
+            hasModelRequest: shouldSelectModel,
+            isContinuedConversation: Boolean(options.conversationId),
+            mode,
+            hasVisibleModelPicker,
+          })
+        ) {
+          shouldSelectModel = false;
+          appendLog(
+            this.paths,
+            "INFO",
+            `Task ${taskId}: continued Task conversation (${options.conversationId}) hides model picker; keeping session-locked model instead of switching to '${options.model}'.`,
+          );
+        }
+      }
+      if (shouldSelectModel && options.model && options.model.trim()) {
         try {
           activeModel = await this.selectModelOnPage(page, selectors, options.model, taskId);
         } catch (err) {
@@ -2348,12 +2545,13 @@ export class GeminiEngine {
 
       const rawNow = latestResponse ? (await latestResponse.innerText().catch(() => "")).trim() : "";
       const hasCopyNow = latestResponse
-        ? (await findFirstVisible(latestResponse, selectors.copyResponseButton, 300)) !== null
+        ? (await this.findResponseCopyButton(latestResponse, selectors, 300)) !== null
         : false;
       const looksStillWorking =
         stopVisible ||
         !latestResponse ||
-        (mode === "task" &&
+        (mode === "task" && !hasCopyNow) ||
+        (mode !== "task" &&
           !hasCopyNow &&
           rawNow.length < 160 &&
           /^(thinking it through|working on it|planning|creating plan|正在思考|正在规划)/i.test(rawNow));

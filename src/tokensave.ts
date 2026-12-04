@@ -137,21 +137,34 @@ export function auditReportCitations(
   }
 
   const resolvedWs = workspaceRoot?.trim() ? path.resolve(workspaceRoot.trim()) : undefined;
+  const wsBaseLower = resolvedWs ? path.basename(resolvedWs).toLowerCase() : "";
   const wsLineCache = new Map<string, number | null>();
   const lookupFileLines = (rawFile: string): { found: boolean; lines?: number; checkedViaWorkspace?: boolean } => {
-    const norm = rawFile.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-    if (exactMap.has(norm)) return { found: true, lines: exactMap.get(norm) };
-    // Suffix match (e.g. `scripts/main.gd` matching `fc5/scripts/main.gd`)
-    let bestSuffixLines: number | undefined;
-    for (const entry of normalizedEntries) {
-      if (entry.norm.endsWith(`/${norm}`) || norm.endsWith(`/${entry.norm}`)) {
-        bestSuffixLines = Math.max(bestSuffixLines ?? 0, entry.lines);
+    const cleanRaw = rawFile.replace(/\\/g, "/").replace(/^\.\//, "");
+    const strippedGitPrefix = cleanRaw.replace(/^[ab]\//, "");
+    const candidateRawPaths = [cleanRaw];
+    if (strippedGitPrefix !== cleanRaw) candidateRawPaths.push(strippedGitPrefix);
+    if (wsBaseLower && cleanRaw.toLowerCase().startsWith(`${wsBaseLower}/`)) {
+      candidateRawPaths.push(cleanRaw.slice(wsBaseLower.length + 1));
+    }
+
+    for (const cand of candidateRawPaths) {
+      const norm = cand.toLowerCase();
+      if (exactMap.has(norm)) return { found: true, lines: exactMap.get(norm) };
+      // Suffix match (e.g. `scripts/main.gd` matching `fc5/scripts/main.gd`)
+      let bestSuffixLines: number | undefined;
+      for (const entry of normalizedEntries) {
+        if (entry.norm.endsWith(`/${norm}`) || norm.endsWith(`/${entry.norm}`)) {
+          bestSuffixLines = Math.max(bestSuffixLines ?? 0, entry.lines);
+        }
+      }
+      if (bestSuffixLines !== undefined) return { found: true, lines: bestSuffixLines };
+      if (!norm.includes("/") && baseMaxMap.has(norm)) {
+        return { found: true, lines: baseMaxMap.get(norm) };
       }
     }
-    if (bestSuffixLines !== undefined) return { found: true, lines: bestSuffixLines };
-    if (!norm.includes("/") && baseMaxMap.has(norm)) {
-      return { found: true, lines: baseMaxMap.get(norm) };
-    }
+
+    const norm = cleanRaw.toLowerCase();
     if (resolvedWs && norm.includes("/")) {
       if (wsLineCache.has(norm)) {
         const cached = wsLineCache.get(norm);
@@ -159,16 +172,18 @@ export function auditReportCitations(
           ? { found: true, lines: cached, checkedViaWorkspace: true }
           : { found: false, checkedViaWorkspace: true };
       }
-      try {
-        const candidate = assertInsideBaseDir(resolvedWs, path.resolve(resolvedWs, rawFile));
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          const text = readTextUtf8Sig(candidate);
-          const count = text.split(/\r?\n/).length;
-          wsLineCache.set(norm, count);
-          return { found: true, lines: count, checkedViaWorkspace: true };
+      for (const cand of candidateRawPaths) {
+        try {
+          const candidate = assertInsideBaseDir(resolvedWs, path.resolve(resolvedWs, cand));
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            const text = readTextUtf8Sig(candidate);
+            const count = text.split(/\r?\n/).length;
+            wsLineCache.set(norm, count);
+            return { found: true, lines: count, checkedViaWorkspace: true };
+          }
+        } catch {
+          // outside workspace or unreadable
         }
-      } catch {
-        // outside workspace or unreadable
       }
       wsLineCache.set(norm, null);
       return { found: false, checkedViaWorkspace: true };
@@ -247,6 +262,13 @@ const EXCLUDED_DIRS = new Set([
   ".venv",
   "venv",
   "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
+  ".cache",
+  ".turbo",
+  ".parcel-cache",
   "dist",
   "build",
   ".next",
@@ -265,6 +287,9 @@ const EXCLUDED_DIRS = new Set([
   "Obj",
   ".expo",
 ]);
+
+const ZIP_JUNK_FILE_RE =
+  /(?:^|\/)(?:\.ds_store|thumbs\.db|\.coverage|desktop\.ini)$|\.(?:pyc|pyo|pyd|tsbuildinfo|orig|rej|swp|swo|tmp|bak)$/i;
 
 const DIRECT_UPLOAD_EXTS = new Set([
   ".pdf",
@@ -384,13 +409,13 @@ const WINDOWS_RESERVED_BASES = new Set([
 ]);
 
 const LAZY_TRUNCATION_PATTERNS: RegExp[] = [
-  /\/\/\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/i,
-  /\/\*\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/i,
-  /#\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/i,
-  /<!--\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/i,
+  /^\s*\/\/\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/im,
+  /^\s*\/\*\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/im,
+  /^\s*#\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/im,
+  /^\s*<!--\s*\.\.\.\s*(existing|unchanged|rest|remaining|omitted|other|more)\b/im,
   /^\s*\.\.\.\s*\((rest|remaining|existing|unchanged|omitted).*?\)\s*$/im,
-  /\/\/\s*省略(其余|现有|未修改|原有)代码/,
-  /#\s*省略(其余|现有|未修改|原有)代码/,
+  /^\s*\/\/\s*省略(其余|现有|未修改|原有)代码/m,
+  /^\s*#\s*省略(其余|现有|未修改|原有)代码/m,
 ];
 
 const SECRET_CONTENT_PATTERNS: RegExp[] = [
@@ -424,7 +449,7 @@ export function writeTextAtomic(filePath: string, content: string): void {
   fs.renameSync(tmpPath, filePath);
 }
 
-function writeBufferAtomic(filePath: string, data: Buffer): void {
+export function writeBufferAtomic(filePath: string, data: Buffer): void {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const fd = fs.openSync(tmpPath, "w", 0o600);
@@ -703,6 +728,7 @@ export function extractSafeZipToStage(
 
     const segs = safeRel.split("/");
     if (segs.some((s) => EXCLUDED_DIRS.has(s) || s === "__MACOSX")) continue;
+    if (ZIP_JUNK_FILE_RE.test(safeRel)) continue;
     if (isSensitiveFile(safeRel, true)) {
       issues.push({
         severity: "warn",
@@ -1607,6 +1633,7 @@ export function buildGitDiffBundle(options: {
 
 export interface PrepareContextOptions {
   contextPaths?: string[];
+  workspaceRoot?: string;
   excludeGlobs?: string[];
   maxBundleKb?: number;
   packZip?: TokenSavePackZipOption;
@@ -1614,6 +1641,71 @@ export interface PrepareContextOptions {
   previousFileHashes?: Record<string, string>;
   forceReupload?: boolean;
   outDir: string;
+}
+
+function getRelativeInsideDir(baseDir: string, targetPath: string): string | null {
+  const rel = path.relative(baseDir, targetPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return rel.replace(/\\/g, "/");
+}
+
+function findCommonAncestorDir(filePaths: string[]): string | null {
+  if (filePaths.length < 2) return null;
+  const parsedList = filePaths.map((p) => {
+    const dir = path.dirname(path.resolve(p));
+    const parsed = path.parse(dir);
+    const tail = dir.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+    return { root: parsed.root, segments: tail };
+  });
+  const firstRoot = parsedList[0].root;
+  const eq = (a: string, b: string): boolean =>
+    process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (!parsedList.every((p) => eq(p.root, firstRoot))) {
+    return null;
+  }
+  const common: string[] = [];
+  const minLen = Math.min(...parsedList.map((p) => p.segments.length));
+  for (let i = 0; i < minLen; i += 1) {
+    const seg = parsedList[0].segments[i];
+    if (parsedList.every((p) => eq(p.segments[i], seg))) {
+      common.push(seg);
+    } else {
+      break;
+    }
+  }
+  if (common.length === 0) return null;
+  return path.join(firstRoot, ...common);
+}
+
+function findSubdirBasenameMatches(workspaceRoot: string, fileName: string, limit = 5): string[] {
+  const targetLower = fileName.toLowerCase();
+  const matches: string[] = [];
+  let visited = 0;
+  const maxVisited = 1500;
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 5 || visited >= maxVisited || matches.length >= limit) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (visited >= maxVisited || matches.length >= limit) break;
+      if (entry.isDirectory()) {
+        if (EXCLUDED_DIRS.has(entry.name) || entry.name.startsWith(".git")) continue;
+        walk(path.join(dir, entry.name), depth + 1);
+      } else if (entry.isFile()) {
+        visited += 1;
+        if (depth > 0 && entry.name.toLowerCase() === targetLower) {
+          const rel = path.relative(workspaceRoot, path.join(dir, entry.name)).replace(/\\/g, "/");
+          matches.push(rel);
+        }
+      }
+    }
+  };
+  walk(workspaceRoot, 0);
+  return matches;
 }
 
 function scoreContextFilePriority(displayPath: string): number {
@@ -1716,6 +1808,9 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     }
   };
 
+  const resolvedWs = options.workspaceRoot?.trim() ? path.resolve(options.workspaceRoot.trim()) : undefined;
+  const resolvedOutDir = path.resolve(options.outDir);
+  const resolvedEntries: Array<{ resolved: string; isDir: boolean }> = [];
   for (const raw of rawPaths) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
@@ -1726,9 +1821,67 @@ export function prepareContextUpload(options: PrepareContextOptions): TokenSaveB
     }
     const stat = fs.statSync(resolved);
     if (stat.isDirectory()) {
-      walkDir(resolved, path.basename(resolved) || "dir", resolved);
+      resolvedEntries.push({ resolved, isDir: true });
     } else if (stat.isFile()) {
-      collectFile(resolved, path.basename(resolved), false);
+      resolvedEntries.push({ resolved, isDir: false });
+    }
+  }
+
+  const unanchoredFiles = resolvedEntries
+    .filter((e) => {
+      if (e.isDir) return false;
+      if (getRelativeInsideDir(resolvedOutDir, e.resolved)) return false;
+      if (resolvedWs && getRelativeInsideDir(resolvedWs, e.resolved)) return false;
+      return true;
+    })
+    .map((e) => e.resolved);
+  const commonSingleFileDir = findCommonAncestorDir(unanchoredFiles);
+
+  const usedDisplayKeys = new Set<string>();
+  const ensureUniqueDisplayPath = (resolved: string, initialDisplay: string): string => {
+    let candidate = initialDisplay.replace(/\\/g, "/");
+    if (!usedDisplayKeys.has(candidate.toLowerCase())) {
+      usedDisplayKeys.add(candidate.toLowerCase());
+      return candidate;
+    }
+    const parts = path.dirname(resolved).split(/[\\/]+/).filter(Boolean);
+    const base = path.basename(resolved);
+    for (let take = 1; take <= Math.min(parts.length, 4); take += 1) {
+      const alt = `${parts.slice(parts.length - take).join("/")}/${base}`;
+      if (!usedDisplayKeys.has(alt.toLowerCase())) {
+        usedDisplayKeys.add(alt.toLowerCase());
+        return alt;
+      }
+    }
+    let idx = 2;
+    const ext = path.posix.extname(candidate);
+    const stem = ext ? candidate.slice(0, -ext.length) : candidate;
+    while (usedDisplayKeys.has(`${stem}_${idx}${ext}`.toLowerCase())) {
+      idx += 1;
+    }
+    candidate = `${stem}_${idx}${ext}`;
+    usedDisplayKeys.add(candidate.toLowerCase());
+    return candidate;
+  };
+
+  for (const entry of resolvedEntries) {
+    if (entry.isDir) {
+      walkDir(entry.resolved, path.basename(entry.resolved) || "dir", entry.resolved);
+    } else {
+      let displayPath: string;
+      if (getRelativeInsideDir(resolvedOutDir, entry.resolved)) {
+        displayPath = path.basename(entry.resolved);
+      } else {
+        const wsRel = resolvedWs ? getRelativeInsideDir(resolvedWs, entry.resolved) : null;
+        if (wsRel) {
+          displayPath = wsRel;
+        } else if (commonSingleFileDir) {
+          displayPath = getRelativeInsideDir(commonSingleFileDir, entry.resolved) ?? path.basename(entry.resolved);
+        } else {
+          displayPath = path.basename(entry.resolved);
+        }
+      }
+      collectFile(entry.resolved, ensureUniqueDisplayPath(entry.resolved, displayPath), false);
     }
   }
 
@@ -1949,9 +2102,15 @@ export function buildTokenSavePrompt(options: {
       `2. Ground your analysis strictly in the uploaded context (${options.bundle.bundledFiles.length} bundled text/code file(s) and ${options.bundle.directFiles.length} direct attachment(s)). Cite concrete filenames and line numbers where helpful.`,
     );
     if (hasZip) {
-      lines.push(
-        "   - A `.zip` codebase archive is attached: you may unpack and inspect/modify its real directory tree directly inside your Task workspace, and deliver either downloadable modified files/zip (preserving relative paths) or a downloadable `.md` guide alongside inline `file:<relpath>` / `patch:<relpath>` blocks.",
-      );
+      if (options.taskType === "code" && options.extractFiles) {
+        lines.push(
+          "   - A `.zip` codebase archive is attached for read-only inspection: unpack and read its exact directory tree/line numbers in your workspace, then deliver ALL code changes inline as minimal `patch:<relpath>` blocks (use `file:<relpath>` ONLY for newly created or small files). Do NOT waste steps rebuilding/re-testing or re-packaging a `.zip` archive merely to deliver source code edits unless the goal explicitly asks for a generated binary or downloadable archive.",
+        );
+      } else {
+        lines.push(
+          "   - A `.zip` codebase archive is attached: you may unpack and inspect/modify its real directory tree directly inside your Task workspace, and deliver either downloadable modified files/zip (preserving relative paths) or a downloadable `.md` guide alongside inline `file:<relpath>` / `patch:<relpath>` blocks.",
+        );
+      }
     }
   }
 
@@ -1966,7 +2125,7 @@ export function buildTokenSavePrompt(options: {
 
   if (options.taskType === "code" && options.extractFiles) {
     lines.push(
-      "3. For EVERY new or fully rewritten file, emit a complete fenced code block whose info string specifies `file:<relative/path>` (e.g., ```ts file:src/example.ts). For targeted edits inside large existing files (>250 lines), you may emit a `patch:<relative/path>` block using exact `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` hunks.",
+      "3. Prefer minimal `patch:<relative/path>` fenced blocks (exact `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` hunks) for edits to existing files. Use a complete `file:<relative/path>` fenced block (e.g., ```ts file:src/example.ts) ONLY for newly created files or small full rewrites.",
     );
     lines.push(
       "4. NEVER use lazy ellipsis or truncation placeholders such as `// ... existing code ...`, `# ... unchanged ...`, or `/* rest omitted */`. Every `file:` block must be complete and syntactically valid; every `patch:` SEARCH block must match verbatim.",
@@ -2153,6 +2312,48 @@ export function parseUnifiedDiffHunks(body: string): PatchHunk[] {
   return hunks;
 }
 
+const STANDALONE_LANG_LABEL_RE =
+  /^(?:python|py|typescript|ts|tsx|javascript|js|jsx|mjs|cjs|json|yaml|yml|toml|bash|sh|shell|powershell|ps1|sql|html|css|scss|go|rust|rs|java|kotlin|kt|cpp|c\+\+|c|csharp|cs|ruby|rb|php|lua|gdscript|gd|diff|patch|text|plaintext|markdown|md)$/i;
+
+function extractCandidatePathFromHeaderLine(line: string): { relativePath: string; language?: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 260) return null;
+  if (/^https?:\/\//i.test(trimmed)) return null;
+
+  // Bare patch:<relpath>, File: <relpath>, or stripped-fence "<lang> patch:<relpath>"
+  const explicitMatch = trimmed.match(
+    /^(?:[-*•]\s+|\d+[.)]\s+|#{1,6}\s+)?(?:\*\*)?(?:([a-zA-Z0-9+#-]+)\s+)?(?:patch|file|path)\s*[:=]\s*`?["']?([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]{1,10})`?["']?(?:\*\*)?(?:\s*\([^)]*\))?$/i,
+  );
+  let rawPath: string | undefined;
+  let detectedLang: string | undefined;
+  if (explicitMatch) {
+    const langPrefix = explicitMatch[1];
+    if (!langPrefix || STANDALONE_LANG_LABEL_RE.test(langPrefix)) {
+      rawPath = explicitMatch[2];
+      if (langPrefix) detectedLang = langPrefix.toLowerCase();
+    }
+  }
+  if (!rawPath) {
+    // Heading / numbered / bold / backticked file path line (e.g. "1. src/remote_worker.py", "### `src/app.ts`")
+    const headerMatch = trimmed.match(
+      /^(?:[-*•]\s+|\d+[.)]\s+|#{1,6}\s+)?(?:\*\*)?`?([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]{1,10})`?(?:\*\*)?(?:\s*[:：]|\s*\([^)]*\))?$/,
+    );
+    rawPath = headerMatch?.[1];
+  }
+  if (!rawPath) return null;
+  const cleaned = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const ext = path.posix.extname(cleaned).toLowerCase();
+  if (!TEXT_CODE_EXTS.has(ext) && !cleaned.includes("/")) return null;
+  try {
+    return {
+      relativePath: validateRelativeStagePath(cleaned),
+      ...(detectedLang ? { language: detectedLang } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function extractFencedPatchBlocks(
   markdown: string,
 ): Array<{ relativePath: string; language?: string; hunks: PatchHunk[]; rawBody: string; error?: string }> {
@@ -2164,6 +2365,8 @@ export function extractFencedPatchBlocks(
     error?: string;
   }> = [];
   const lines = markdown.split(/\r?\n/);
+  const fencedLineMask = new Uint8Array(lines.length);
+  const fencedPathsLower = new Set<string>();
   let i = 0;
   while (i < lines.length) {
     const openMatch = lines[i].match(/^(`{3,}|~{3,})\s*([^\r\n]*)$/);
@@ -2171,6 +2374,7 @@ export function extractFencedPatchBlocks(
       i += 1;
       continue;
     }
+    const openIdx = i;
     const fence = openMatch[1];
     const info = openMatch[2].trim();
     const patchMatch = info.match(/(?:^|\s)patch\s*[:=]\s*["']?([^\s"']+)["']?/i);
@@ -2188,6 +2392,9 @@ export function extractFencedPatchBlocks(
       }
       bodyLines.push(lines[i]);
       i += 1;
+    }
+    for (let k = openIdx; k < i && k < lines.length; k += 1) {
+      fencedLineMask[k] = 1;
     }
 
     if (patchMatch && patchMatch[1]) {
@@ -2217,9 +2424,126 @@ export function extractFencedPatchBlocks(
         });
         continue;
       }
+      fencedPathsLower.add(rawRel.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase());
       results.push({ relativePath: rawRel, language, hunks, rawBody });
     }
   }
+
+  // Fallback recovery for dom_fallback outputs where triple-backtick fences were stripped,
+  // e.g. "1. src/remote_worker.py\nPython\n<<<<<<< SEARCH\n...\n=======\n...\n>>>>>>> REPLACE"
+  const unfencedByPath = new Map<
+    string,
+    { relativePath: string; language?: string; hunks: PatchHunk[]; rawChunks: string[] }
+  >();
+  let activeUnfencedPath: string | null = null;
+  let activeUnfencedLang: string | undefined;
+  let lineIdx = 0;
+  while (lineIdx < lines.length) {
+    if (fencedLineMask[lineIdx]) {
+      activeUnfencedPath = null;
+      activeUnfencedLang = undefined;
+      lineIdx += 1;
+      continue;
+    }
+    if (!/^<<<<<<<\s*SEARCH\s*$/.test(lines[lineIdx].trim())) {
+      const trimmedLine = lines[lineIdx].trim();
+      if (trimmedLine) {
+        const maybeHeader = extractCandidatePathFromHeaderLine(trimmedLine);
+        if (maybeHeader) {
+          activeUnfencedPath = maybeHeader.relativePath;
+          activeUnfencedLang = maybeHeader.language;
+        } else if (STANDALONE_LANG_LABEL_RE.test(trimmedLine)) {
+          if (activeUnfencedPath) activeUnfencedLang = trimmedLine.toLowerCase();
+        } else {
+          // Clear active unfenced target on any ordinary prose or heading line to prevent crosstalk
+          activeUnfencedPath = null;
+          activeUnfencedLang = undefined;
+        }
+      }
+      lineIdx += 1;
+      continue;
+    }
+
+    const searchStart = lineIdx;
+    let sepIdx = -1;
+    let endIdx = -1;
+    for (let j = searchStart + 1; j < lines.length; j += 1) {
+      if (fencedLineMask[j]) break;
+      const t = lines[j].trim();
+      if (sepIdx === -1 && /^=======\s*$/.test(t)) {
+        sepIdx = j;
+        continue;
+      }
+      if (sepIdx !== -1 && /^>>>>>>>\s*REPLACE\s*$/.test(t)) {
+        endIdx = j;
+        break;
+      }
+      if (/^<<<<<<<\s*SEARCH\s*$/.test(t)) break;
+    }
+
+    if (sepIdx === -1 || endIdx === -1) {
+      lineIdx += 1;
+      continue;
+    }
+
+    // Resolve file header strictly within 6 lines above SEARCH (allowing optional language label & <=2 blank lines)
+    let resolvedPath = activeUnfencedPath;
+    let resolvedLang = activeUnfencedLang;
+    let blankSeen = 0;
+    for (let back = searchStart - 1; back >= Math.max(0, searchStart - 6); back -= 1) {
+      if (fencedLineMask[back]) break;
+      const t = lines[back].trim();
+      if (!t) {
+        blankSeen += 1;
+        if (blankSeen > 2) break;
+        continue;
+      }
+      if (/^>>>>>>>\s*REPLACE\s*$/.test(t)) break;
+      if (STANDALONE_LANG_LABEL_RE.test(t)) {
+        if (!resolvedLang) resolvedLang = t.toLowerCase();
+        continue;
+      }
+      const hdr = extractCandidatePathFromHeaderLine(t);
+      if (hdr) {
+        resolvedPath = hdr.relativePath;
+        if (!resolvedLang && hdr.language) resolvedLang = hdr.language;
+        break;
+      }
+      break;
+    }
+
+    const searchBody = lines.slice(searchStart + 1, sepIdx).join("\n");
+    const replaceBody = lines.slice(sepIdx + 1, endIdx).join("\n");
+    if (resolvedPath && searchBody.trim().length > 0 && !fencedPathsLower.has(resolvedPath.toLowerCase())) {
+      const key = resolvedPath.toLowerCase();
+      const rawChunk = lines.slice(searchStart, endIdx + 1).join("\n");
+      const existing = unfencedByPath.get(key);
+      if (existing) {
+        existing.hunks.push({ search: searchBody, replace: replaceBody });
+        existing.rawChunks.push(rawChunk);
+      } else {
+        unfencedByPath.set(key, {
+          relativePath: resolvedPath,
+          language: resolvedLang,
+          hunks: [{ search: searchBody, replace: replaceBody }],
+          rawChunks: [rawChunk],
+        });
+      }
+      activeUnfencedPath = resolvedPath;
+      activeUnfencedLang = resolvedLang;
+    }
+    lineIdx = endIdx + 1;
+  }
+
+  for (const item of unfencedByPath.values()) {
+    results.push({
+      relativePath: item.relativePath,
+      ...(item.language ? { language: item.language } : {}),
+      hunks: item.hunks,
+      rawBody: item.rawChunks.join("\n\n"),
+    });
+  }
+
   return results;
 }
 
@@ -2371,18 +2695,23 @@ function runSyntaxCheckOnFile(filePath: string): TokenSaveAuditIssue | null {
   }
 
   if (ext === ".py") {
+    // Use compile() via -B -c instead of `-m py_compile` because py_compile explicitly writes
+    // __pycache__/*.pyc even when -B / PYTHONDONTWRITEBYTECODE=1 are set.
+    const pyCheckScript =
+      "import sys\np = sys.argv[1]\nwith open(p, 'rb') as f:\n    compile(f.read(), p, 'exec')";
+    const pyEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: "1" };
     const pyCmds: Array<[string, string[]]> =
       process.platform === "win32"
         ? [
-            ["py", ["-3", "-m", "py_compile", filePath]],
-            ["python", ["-m", "py_compile", filePath]],
+            ["py", ["-3", "-B", "-c", pyCheckScript, filePath]],
+            ["python", ["-B", "-c", pyCheckScript, filePath]],
           ]
         : [
-            ["python3", ["-m", "py_compile", filePath]],
-            ["python", ["-m", "py_compile", filePath]],
+            ["python3", ["-B", "-c", pyCheckScript, filePath]],
+            ["python", ["-B", "-c", pyCheckScript, filePath]],
           ];
     for (const [cmd, args] of pyCmds) {
-      const proc = spawnSync(cmd, args, { windowsHide: true, timeout: 5000 });
+      const proc = spawnSync(cmd, args, { windowsHide: true, timeout: 5000, env: pyEnv });
       if (proc.error) continue;
       if (proc.status !== 0) {
         const detail = decodeBufferSafe(proc.stderr || proc.stdout).trim().slice(0, 300);
@@ -2406,7 +2735,7 @@ function runSyntaxCheckOnFile(filePath: string): TokenSaveAuditIssue | null {
         fileName: path.basename(filePath),
         reportDiagnostics: true,
         compilerOptions: {
-          jsx: ext === ".tsx" ? ts.JsxEmit.Preserve : ts.JsxEmit.None,
+          ...(ext === ".tsx" ? { jsx: ts.JsxEmit.Preserve } : {}),
           target: ts.ScriptTarget.ES2022,
           module: ts.ModuleKind.ESNext,
         },
@@ -2707,7 +3036,10 @@ export function materializeAndAuditOutput(options: {
     stagedDir = path.join(outDir, "staged");
     ensureDir(stagedDir);
 
-    const stagedRelSet = new Set<string>();
+    const stagedRelLowerSet = new Set<string>();
+    const markdownBaseSet = new Set<string>();
+    const resolvedWsForStage = options.workspaceRoot?.trim() ? path.resolve(options.workspaceRoot.trim()) : undefined;
+
     for (const block of blocks) {
       if (block.error) {
         reportIssues.push({
@@ -2722,7 +3054,8 @@ export function materializeAndAuditOutput(options: {
         const safeRel = validateRelativeStagePath(block.relativePath);
         const stagedPath = assertInsideBaseDir(stagedDir, path.join(stagedDir, safeRel));
         writeTextAtomic(stagedPath, block.content);
-        stagedRelSet.add(safeRel);
+        stagedRelLowerSet.add(safeRel.toLowerCase());
+        markdownBaseSet.add(path.posix.basename(safeRel).toLowerCase());
         stagedFiles.push({
           relativePath: safeRel,
           stagedPath,
@@ -2760,7 +3093,8 @@ export function materializeAndAuditOutput(options: {
           const stagedPatchPath = assertInsideBaseDir(patchDir, path.join(patchDir, `${safeRel}.patch.json`));
           const payload = JSON.stringify({ relativePath: safeRel, hunks: pb.hunks }, null, 2);
           writeTextAtomic(stagedPatchPath, payload);
-          stagedRelSet.add(safeRel);
+          stagedRelLowerSet.add(safeRel.toLowerCase());
+          markdownBaseSet.add(path.posix.basename(safeRel).toLowerCase());
           stagedFiles.push({
             relativePath: safeRel,
             stagedPath: stagedPatchPath,
@@ -2781,7 +3115,8 @@ export function materializeAndAuditOutput(options: {
       }
     }
 
-    // Dual-track staging: also ingest Task-generated downloadable .zip codebases and standalone source files
+    // Dual-track staging: also ingest Task-generated downloadable .zip codebases and standalone source files,
+    // strictly giving priority to inline markdown patch:/file: blocks over download_zip.
     for (const asset of fileMediaAssets) {
       const origName = asset.originalName || path.basename(asset.localPath);
       if (TRANSIENT_GEMINI_CODE_SNIPPET_RE.test(origName)) {
@@ -2792,19 +3127,47 @@ export function materializeAndAuditOutput(options: {
         const extracted = extractSafeZipToStage(asset.localPath, stagedDir);
         reportIssues.push(...extracted.issues);
         for (const sf of extracted.staged) {
-          if (!stagedRelSet.has(sf.relativePath)) {
-            stagedRelSet.add(sf.relativePath);
-            stagedFiles.push(sf);
+          const lowerRel = sf.relativePath.toLowerCase();
+          if (stagedRelLowerSet.has(lowerRel)) {
+            continue;
           }
+          if (!sf.relativePath.includes("/") && markdownBaseSet.has(lowerRel)) {
+            reportIssues.push({
+              severity: "warn",
+              code: "ZIP_SHADOWED_BY_MARKDOWN_PATCH",
+              file: sf.relativePath,
+              message: `ZIP 内扁平条目 '${sf.relativePath}' 已被正文 patch:/file: 同名目标覆盖，已自动跳过以防在根目录新建重复文件。`,
+            });
+            continue;
+          }
+          if (
+            resolvedWsForStage &&
+            !sf.relativePath.includes("/") &&
+            fs.existsSync(resolvedWsForStage) &&
+            !fs.existsSync(path.join(resolvedWsForStage, sf.relativePath))
+          ) {
+            const subdirMatches = findSubdirBasenameMatches(resolvedWsForStage, sf.relativePath, 3);
+            if (subdirMatches.length > 0) {
+              reportIssues.push({
+                severity: "warn",
+                code: "ZIP_FLAT_PATH_MISALIGNED",
+                file: sf.relativePath,
+                message: `ZIP 条目 '${sf.relativePath}' 疑似扁平化路径错位：工作区根目录不存在该文件，但子目录存在匹配 (${subdirMatches.join(", ")})。`,
+              });
+            }
+          }
+          stagedRelLowerSet.add(lowerRel);
+          stagedFiles.push(sf);
         }
       } else if (TEXT_CODE_EXTS.has(ext) && ext !== ".md" && ext !== ".txt" && ext !== ".patch" && ext !== ".diff") {
         try {
           const safeRel = validateRelativeStagePath(origName);
-          if (!stagedRelSet.has(safeRel) && !isSensitiveFile(safeRel, true)) {
+          const lowerRel = safeRel.toLowerCase();
+          if (!stagedRelLowerSet.has(lowerRel) && !isSensitiveFile(safeRel, true)) {
             const text = readTextUtf8Sig(asset.localPath);
             const stagedPath = assertInsideBaseDir(stagedDir, path.join(stagedDir, safeRel));
             writeTextAtomic(stagedPath, text);
-            stagedRelSet.add(safeRel);
+            stagedRelLowerSet.add(lowerRel);
             stagedFiles.push({
               relativePath: safeRel,
               stagedPath,
@@ -2886,6 +3249,37 @@ export function materializeAndAuditOutput(options: {
     }
   }
 
+  const stagedSummary =
+    stagedFiles.length > 0
+      ? stagedFiles.map((sf) => {
+          const isPatch = sf.kind === "patch";
+          const modeLabel = isPatch ? "patch" : "full";
+          let snippet = "";
+          try {
+            const raw = readTextUtf8Sig(sf.stagedPath);
+            if (isPatch) {
+              const parsed = JSON.parse(raw) as { hunks?: Array<{ target?: string }> };
+              const heads = (parsed.hunks ?? [])
+                .slice(0, 3)
+                .map((h, idx) => `#${idx + 1}:${String(h.target ?? "").split(/\r?\n/)[0].trim().slice(0, 80)}`);
+              snippet = heads.join(" | ");
+            } else {
+              const heads = raw
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter((l) => /^(export |function |class |def |async |interface |type |const |let |# |<section|<div id=)/.test(l))
+                .slice(0, 3)
+                .map((l) => l.slice(0, 80));
+              snippet = heads.join(" | ");
+            }
+          } catch {
+            // best effort
+          }
+          const summary = `${modeLabel} ${sf.lines}L/${sf.bytes}B${snippet ? ` :: ${snippet}` : ""}`.slice(0, 400);
+          return { relativePath: sf.relativePath, summary };
+        })
+      : undefined;
+
   const provisionalDigest: TokenSaveDigest = {
     taskId: options.taskId,
     taskType: options.taskType,
@@ -2925,6 +3319,7 @@ export function materializeAndAuditOutput(options: {
     ...(jsonValid !== undefined ? { jsonValid } : {}),
     ...(stagedDir ? { stagedDir } : {}),
     stagedFiles,
+    ...(stagedSummary ? { stagedSummary } : {}),
     ...(downloadedDocs.length > 0 ? { downloadedDocs } : {}),
     ...(options.gitDiffMeta ? { gitDiffMeta: options.gitDiffMeta } : {}),
     ...(options.handoffMeta ? { handoffMeta: options.handoffMeta } : {}),
@@ -2960,12 +3355,92 @@ export function materializeAndAuditOutput(options: {
     netAgyTokensSavedEst: netSaved,
     roiRatio,
     belowBreakEven: netSaved < 500,
+    scope: "web_side_only",
+    honestNetRequires: "tokensave-roi",
   };
 
   return provisionalDigest;
 }
 
-function computeSimpleLineDelta(
+type LineDiffOp = { type: "equal" | "delete" | "insert"; line: string };
+
+function computeMyersDiffOps(
+  oldLines: string[],
+  newLines: string[],
+  maxEditDist = 1200,
+): LineDiffOp[] | null {
+  const n = oldLines.length;
+  const m = newLines.length;
+  if (n === 0 && m === 0) return [];
+  if (n === 0) return newLines.map((line) => ({ type: "insert", line }));
+  if (m === 0) return oldLines.map((line) => ({ type: "delete", line }));
+  if (n + m > 12_000) return null;
+  const maxD = Math.min(n + m, maxEditDist);
+  const offset = maxD + 1;
+  const v = new Int32Array(2 * maxD + 3);
+  v.fill(-1);
+  v[offset + 1] = 0;
+  const trace: Int32Array[] = [];
+
+  for (let d = 0; d <= maxD; d += 1) {
+    trace.push(v.slice(offset - d, offset + d + 1));
+    for (let k = -d; k <= d; k += 2) {
+      const kIdx = offset + k;
+      let x: number;
+      if (k === -d || (k !== d && v[kIdx - 1] < v[kIdx + 1])) {
+        x = v[kIdx + 1];
+      } else {
+        x = v[kIdx - 1] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && oldLines[x] === newLines[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[kIdx] = x;
+      if (x >= n && y >= m) {
+        const revOps: LineDiffOp[] = [];
+        let curX = n;
+        let curY = m;
+        for (let step = d; step > 0; step -= 1) {
+          const prevV = trace[step];
+          const curK = curX - curY;
+          const curKIdx = step + curK;
+          let prevK: number;
+          if (curK === -step || (curK !== step && prevV[curKIdx - 1] < prevV[curKIdx + 1])) {
+            prevK = curK + 1;
+          } else {
+            prevK = curK - 1;
+          }
+          const prevX = prevV[step + prevK];
+          const prevY = prevX - prevK;
+          while (curX > prevX && curY > prevY) {
+            curX -= 1;
+            curY -= 1;
+            revOps.push({ type: "equal", line: oldLines[curX] });
+          }
+          if (curX === prevX) {
+            curY -= 1;
+            revOps.push({ type: "insert", line: newLines[curY] });
+          } else {
+            curX -= 1;
+            revOps.push({ type: "delete", line: oldLines[curX] });
+          }
+        }
+        while (curX > 0 && curY > 0) {
+          curX -= 1;
+          curY -= 1;
+          revOps.push({ type: "equal", line: oldLines[curX] });
+        }
+        revOps.reverse();
+        return revOps;
+      }
+    }
+  }
+  return null;
+}
+
+export function computeSimpleLineDelta(
   oldText: string | null,
   newText: string,
   relPath: string,
@@ -2992,7 +3467,6 @@ function computeSimpleLineDelta(
   }
 
   const oldLines = oldText.split(/\r?\n/);
-  // Fast prefix/suffix trim for accurate compact diff without O(N*M) blowup
   let start = 0;
   while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
     start += 1;
@@ -3004,27 +3478,127 @@ function computeSimpleLineDelta(
     newEnd -= 1;
   }
 
-  const removedSlice = oldLines.slice(start, oldEnd + 1);
-  const addedSlice = newLines.slice(start, newEnd + 1);
-  const ctxBefore = oldLines.slice(Math.max(0, start - 2), start).map((l) => ` ${l}`);
-  const ctxAfter = oldLines.slice(oldEnd + 1, Math.min(oldLines.length, oldEnd + 3)).map((l) => ` ${l}`);
+  const oldMid = oldLines.slice(start, oldEnd + 1);
+  const newMid = newLines.slice(start, newEnd + 1);
+  const myersOps = computeMyersDiffOps(oldMid, newMid);
 
-  const patchLines = [
-    `--- a/${relPath}`,
-    `+++ b/${relPath}`,
-    `@@ -${start + 1},${removedSlice.length} +${start + 1},${addedSlice.length} @@`,
-    ...ctxBefore,
-    ...removedSlice.slice(0, 80).map((l) => `-${l}`),
-    ...(removedSlice.length > 80 ? [`-... (${removedSlice.length - 80} more removed lines)`] : []),
-    ...addedSlice.slice(0, 80).map((l) => `+${l}`),
-    ...(addedSlice.length > 80 ? [`+... (${addedSlice.length - 80} more added lines)`] : []),
-    ...ctxAfter,
+  if (!myersOps) {
+    // Safe O(N) fallback for very large / heavily rewritten files
+    const ctxBefore = oldLines.slice(Math.max(0, start - 2), start).map((l) => ` ${l}`);
+    const ctxAfter = oldLines.slice(oldEnd + 1, Math.min(oldLines.length, oldEnd + 3)).map((l) => ` ${l}`);
+    const patchLines = [
+      `--- a/${relPath}`,
+      `+++ b/${relPath}`,
+      `@@ -${start + 1},${oldMid.length} +${start + 1},${newMid.length} @@`,
+      ...ctxBefore,
+      ...oldMid.slice(0, 80).map((l) => `-${l}`),
+      ...(oldMid.length > 80 ? [`-... (${oldMid.length - 80} more removed lines)`] : []),
+      ...newMid.slice(0, 80).map((l) => `+${l}`),
+      ...(newMid.length > 80 ? [`+... (${newMid.length - 80} more added lines)`] : []),
+      ...ctxAfter,
+    ];
+    return {
+      action: "modify",
+      addedLines: newMid.length,
+      removedLines: oldMid.length,
+      patch: patchLines.join("\n"),
+    };
+  }
+
+  const contextLines = 3;
+  const leadStart = Math.max(0, start - contextLines);
+  const tailEnd = Math.min(oldLines.length, oldEnd + 1 + contextLines);
+  const combinedOps: LineDiffOp[] = [
+    ...oldLines.slice(leadStart, start).map((line): LineDiffOp => ({ type: "equal", line })),
+    ...myersOps,
+    ...oldLines.slice(oldEnd + 1, tailEnd).map((line): LineDiffOp => ({ type: "equal", line })),
   ];
+
+  let addedLines = 0;
+  let removedLines = 0;
+  const changeIndices: number[] = [];
+  for (let idx = 0; idx < combinedOps.length; idx += 1) {
+    const op = combinedOps[idx];
+    if (op.type === "insert") {
+      addedLines += 1;
+      changeIndices.push(idx);
+    } else if (op.type === "delete") {
+      removedLines += 1;
+      changeIndices.push(idx);
+    }
+  }
+
+  // Precompute 1-based (oldLine, newLine) cursor before each op
+  const oldPosBefore = new Int32Array(combinedOps.length + 1);
+  const newPosBefore = new Int32Array(combinedOps.length + 1);
+  let curOld = leadStart + 1;
+  let curNew = leadStart + 1;
+  for (let idx = 0; idx < combinedOps.length; idx += 1) {
+    oldPosBefore[idx] = curOld;
+    newPosBefore[idx] = curNew;
+    const t = combinedOps[idx].type;
+    if (t === "equal" || t === "delete") curOld += 1;
+    if (t === "equal" || t === "insert") curNew += 1;
+  }
+  oldPosBefore[combinedOps.length] = curOld;
+  newPosBefore[combinedOps.length] = curNew;
+
+  // Merge nearby change spans into standard multi-hunk unified diff ranges
+  const hunkRanges: Array<{ start: number; end: number }> = [];
+  for (const chIdx of changeIndices) {
+    const hStart = Math.max(0, chIdx - contextLines);
+    const hEnd = Math.min(combinedOps.length - 1, chIdx + contextLines);
+    const prev = hunkRanges[hunkRanges.length - 1];
+    if (prev && hStart <= prev.end + 1) {
+      prev.end = Math.max(prev.end, hEnd);
+    } else {
+      hunkRanges.push({ start: hStart, end: hEnd });
+    }
+  }
+
+  if (hunkRanges.length === 0) {
+    return {
+      action: "modify",
+      addedLines: 0,
+      removedLines: 0,
+      patch: "",
+    };
+  }
+
+  const patchLines: string[] = [`--- a/${relPath}`, `+++ b/${relPath}`];
+  const maxBodyLines = 240;
+  let emittedBodyLines = 0;
+  let truncated = false;
+
+  for (const hr of hunkRanges) {
+    if (emittedBodyLines >= maxBodyLines) {
+      truncated = true;
+      break;
+    }
+    const oldStart = oldPosBefore[hr.start];
+    const newStart = newPosBefore[hr.start];
+    const oldCount = oldPosBefore[hr.end + 1] - oldStart;
+    const newCount = newPosBefore[hr.end + 1] - newStart;
+    patchLines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    for (let idx = hr.start; idx <= hr.end; idx += 1) {
+      if (emittedBodyLines >= maxBodyLines) {
+        truncated = true;
+        break;
+      }
+      const op = combinedOps[idx];
+      const prefix = op.type === "insert" ? "+" : op.type === "delete" ? "-" : " ";
+      patchLines.push(`${prefix}${op.line}`);
+      emittedBodyLines += 1;
+    }
+  }
+  if (truncated) {
+    patchLines.push(`... (diff output truncated at ${maxBodyLines} lines; exact delta: +${addedLines} / -${removedLines})`);
+  }
 
   return {
     action: "modify",
-    addedLines: addedSlice.length,
-    removedLines: removedSlice.length,
+    addedLines,
+    removedLines,
     patch: patchLines.join("\n"),
   };
 }
@@ -3050,8 +3624,8 @@ function restoreFromBackup(backupDir: string): number {
   let restored = 0;
   for (const entry of manifest.entries) {
     if (entry.existedBefore && entry.backupPath && fs.existsSync(entry.backupPath)) {
-      const content = fs.readFileSync(entry.backupPath, "utf8");
-      writeTextAtomic(entry.targetPath, content);
+      const rawBuf = fs.readFileSync(entry.backupPath);
+      writeBufferAtomic(entry.targetPath, rawBuf);
       restored += 1;
     } else if (!entry.existedBefore && fs.existsSync(entry.targetPath)) {
       fs.unlinkSync(entry.targetPath);
@@ -3248,6 +3822,10 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
       });
     } else {
       newContent = readTextUtf8Sig(sf.stagedPath);
+      // Preserve existing file's CRLF line endings when applying full-file replacements
+      if (oldContent !== null && oldContent.includes("\r\n")) {
+        newContent = newContent.replace(/\r?\n/g, "\r\n");
+      }
       auditTargets.push(sf);
     }
     resolvedContents.set(safeRel, newContent);
@@ -3265,6 +3843,16 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
       .filter((i) => i.file === safeRel)
       .map((i) => `[${i.severity}:${i.code}] ${i.message}`);
 
+    if (sf.source === "download_zip" && !safeRel.includes("/") && oldContent === null) {
+      const subdirMatches = findSubdirBasenameMatches(workspaceRoot, safeRel, 3);
+      if (subdirMatches.length > 0) {
+        const msg = `ZIP 条目 '${safeRel}' 疑似扁平化路径错位：工作区根目录不存在该文件，但子目录存在匹配 (${subdirMatches.join(", ")})，已阻断静默在根目录新建`;
+        audit.issues.push({ severity: "error", code: "ZIP_FLAT_PATH_MISALIGNED", file: safeRel, message: msg });
+        audit.passed = false;
+        fileWarnings.push(`[error:ZIP_FLAT_PATH_MISALIGNED] ${msg}`);
+      }
+    }
+
     if (delta.action === "modify" && oldContent) {
       const oldLineCount = oldContent.split(/\r?\n/).length;
       const newLineCount = newContent.split(/\r?\n/).length;
@@ -3280,6 +3868,11 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
       }
 
       if (isTestFilePath(safeRel)) {
+        if (sf.source === "download_zip") {
+          const msg = `来源为 download_zip 的整文件产物将覆盖已有测试文件 '${safeRel}'，请先核查 diff 避免冲掉本地 TDD 用例`;
+          audit.issues.push({ severity: "warn", code: "ZIP_OVERWRITES_TEST_FILE", file: safeRel, message: msg });
+          fileWarnings.push(`[warn:ZIP_OVERWRITES_TEST_FILE] ${msg}`);
+        }
         const oldTests = countTestCasesAndAssertions(oldContent);
         const newTests = countTestCasesAndAssertions(newContent);
         if (oldTests > 0 && newTests < oldTests) {
@@ -3297,6 +3890,8 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
       action: delta.action,
       addedLines: delta.addedLines,
       removedLines: delta.removedLines,
+      ...(sf.kind ? { kind: sf.kind } : {}),
+      ...(sf.source ? { source: sf.source } : {}),
       warnings: fileWarnings,
     });
     if (delta.patch) {
@@ -3347,7 +3942,7 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
     let backupFilePath: string | undefined;
     if (existedBefore) {
       backupFilePath = assertInsideBaseDir(backupDir, path.join(backupDir, entry.relativePath));
-      writeTextAtomic(backupFilePath, fs.readFileSync(entry.targetPath, "utf8"));
+      writeBufferAtomic(backupFilePath, fs.readFileSync(entry.targetPath));
     }
     backupManifest.entries.push({
       relativePath: entry.relativePath,
@@ -3447,6 +4042,7 @@ export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record
 
   if (digest.stagedDir) out.stagedDir = digest.stagedDir;
   if (digest.stagedFiles.length > 0) out.stagedFiles = digest.stagedFiles;
+  if (digest.stagedSummary && digest.stagedSummary.length > 0) out.stagedSummary = digest.stagedSummary;
   if (digest.downloadedDocs && digest.downloadedDocs.length > 0) {
     const visibleDocs = digest.downloadedDocs.filter((d) => !TRANSIENT_GEMINI_CODE_SNIPPET_RE.test(d.name));
     if (visibleDocs.length > 0) out.downloadedDocs = visibleDocs;

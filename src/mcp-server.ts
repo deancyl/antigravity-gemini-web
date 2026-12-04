@@ -16,7 +16,7 @@ function formatResult(payload: unknown): { content: Array<{ type: "text"; text: 
 }
 
 export function createGeminiWebMcpServer(rootDir?: string): McpServer {
-  const client = new DaemonClient(rootDir);
+  const client = new DaemonClient(rootDir, makeInProcessDaemonHost(rootDir));
   const server = new McpServer({
     name: "gemini-web-bridge",
     version: "1.0.0",
@@ -698,6 +698,38 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
   return server;
 }
 
+/**
+ * The MCP server is spawned by the Antigravity host over stdio and lives for the whole IDE session,
+ * outside any run_command Job Object. Hosting the HTTP daemon inside this process (no child spawn)
+ * keeps it alive across CLI invocations and avoids spawn EPERM / antivirus launcher heuristics.
+ */
+let inProcessHosting: Promise<void> | null = null;
+
+export function makeInProcessDaemonHost(rootDir?: string): () => Promise<void> {
+  // Process-wide single-flight: concurrent callers share one startDaemon(); once settled the slot is
+  // released so a later call can re-host after `stop --drain` or a crash.
+  return () => {
+    if (!inProcessHosting) {
+      inProcessHosting = (async () => {
+        const { startDaemon } = await import("./daemon.js");
+        await startDaemon(rootDir);
+      })().finally(() => {
+        inProcessHosting = null;
+      });
+    }
+    return inProcessHosting;
+  };
+}
+
+export async function hostDaemonIfAbsent(rootDir?: string): Promise<void> {
+  const client = new DaemonClient(rootDir, makeInProcessDaemonHost(rootDir));
+  try {
+    await client.ensureDaemonRunning();
+  } catch (err) {
+    process.stderr.write(`[gemini-web-mcp] in-process daemon host failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
 const isDirectMain =
   process.argv[1] &&
   import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/").split("/").slice(-2).join("/"));
@@ -706,4 +738,7 @@ if (isDirectMain) {
   const server = createGeminiWebMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  if (process.env.GWB_MCP_NO_DAEMON_HOST !== "1") {
+    void hostDaemonIfAbsent();
+  }
 }

@@ -228,19 +228,12 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
   const paths = buildPaths(rootDir);
   const config = loadConfig(paths);
   const store = new StateStore(paths, config.defaultAccount);
-  // Reap stale queued/running tasks left over from a previous crashed/restarted daemon
+  // Reap stale queued/running tasks left over from a previous crashed/restarted daemon.
+  // TokenSave tasks that already reached a Gemini conversation are marked "recovering" and harvested
+  // automatically after listen (zero extra quota) instead of being failed.
+  let recoverIds: string[] = [];
   await store.mutate((draft) => {
-    const nowIso = new Date().toISOString();
-    for (const task of Object.values(draft.tasks)) {
-      if (task.status === "queued" || task.status === "running") {
-        task.status = "failed";
-        task.updatedAt = nowIso;
-        task.error = {
-          code: "INTERNAL_ERROR",
-          message: "守护进程已重启，上次中断的后台任务已自动标记为失败（避免无限轮询）。",
-        };
-      }
-    }
+    recoverIds = reapInterruptedTasks(draft.tasks, new Date().toISOString());
   });
   const guard = new ExecutionGuard(config);
   const chromeManager = new ChromeManager(paths, config, store);
@@ -915,10 +908,15 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           }
         }
 
+        const workspaceRootForAudit =
+          typeof body.workspaceRoot === "string" && body.workspaceRoot.trim()
+            ? body.workspaceRoot.trim()
+            : gitDiffRepo;
         const bundle =
           mergedContextPaths.length > 0
             ? prepareContextUpload({
                 contextPaths: mergedContextPaths,
+                workspaceRoot: workspaceRootForAudit,
                 excludeGlobs,
                 maxBundleKb,
                 packZip,
@@ -977,10 +975,6 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         const now = new Date().toISOString();
         const explicitTimeoutMs =
           typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
-        const workspaceRootForAudit =
-          typeof body.workspaceRoot === "string" && body.workspaceRoot.trim()
-            ? body.workspaceRoot.trim()
-            : gitDiffRepo;
         const bundledFileLineCounts: Record<string, number> = {};
         if (bundle) {
           for (const bf of bundle.bundledFiles) {
@@ -1437,6 +1431,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
                   actualMode: fixAsk.mode,
                   askResult: fixAsk,
                   extractFiles: true,
+                  workspaceRoot,
                 });
                 if (!fixDigest.audit.passed || fixDigest.stagedFiles.length === 0) {
                   autoFixHistory.push({
@@ -1863,7 +1858,80 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
 
   appendLog(paths, "INFO", `Daemon listening on http://${host}:${port} (pid=${process.pid})`);
 
+  if (recoverIds.length > 0) {
+    void recoverInterruptedTasks(paths, store, host, port, token, recoverIds);
+  }
+
   return { host, port, token, stop: shutdown };
+}
+
+/**
+ * Pure reaper: tokensave tasks interrupted mid-run that already have a Gemini conversation become
+ * "recovering" (returned for auto-harvest); everything else queued/running is failed as before.
+ */
+export function reapInterruptedTasks(tasks: Record<string, TaskRecord>, nowIso: string): string[] {
+  const recover: string[] = [];
+  for (const task of Object.values(tasks)) {
+    if (task.status !== "queued" && task.status !== "running" && task.status !== "recovering") continue;
+    task.updatedAt = nowIso;
+    if (task.type === "tokensave" && task.status !== "queued" && (task.conversationId || task.conversationUrl)) {
+      task.status = "recovering";
+      recover.push(task.id);
+      continue;
+    }
+    task.status = "failed";
+    task.error = {
+      code: "INTERNAL_ERROR",
+      message: "守护进程已重启，上次中断的后台任务已自动标记为失败（避免无限轮询）。",
+    };
+  }
+  return recover;
+}
+
+async function recoverInterruptedTasks(
+  paths: ReturnType<typeof buildPaths>,
+  store: StateStore,
+  host: string,
+  port: number,
+  token: string,
+  ids: string[],
+): Promise<void> {
+  for (const id of ids) {
+    let errMsg = "";
+    try {
+      const resp = await fetch(`http://${host}:${port}/api/tokensave/harvest`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-bridge-token": token },
+        body: JSON.stringify({ taskId: id }),
+      });
+      if (resp.ok) {
+        await store.mutate((draft) => {
+          const t = draft.tasks[id];
+          if (t?.tokenSave) (t.tokenSave as unknown as Record<string, unknown>).recoveredAfterRestart = true;
+        });
+        appendLog(paths, "INFO", `Recovered interrupted task ${id} via harvest after restart`);
+        continue;
+      }
+      errMsg = `HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    await store.mutate((draft) => {
+      const t = draft.tasks[id];
+      if (!t || t.status !== "recovering") return;
+      t.status = "failed";
+      t.updatedAt = new Date().toISOString();
+      t.error = {
+        code: "INTERNAL_ERROR",
+        message: `守护进程重启后自动回收失败，请用 tokensave-harvest --task-id ${id} 重试: ${errMsg}`,
+        details: {
+          ...(t.conversationId ? { conversationId: t.conversationId } : {}),
+          ...(t.conversationUrl ? { recoverableConversationUrl: t.conversationUrl } : {}),
+        },
+      };
+    });
+    appendLog(paths, "WARN", `Auto-recover failed for ${id}: ${errMsg}`);
+  }
 }
 
 // Direct entrypoint when launched as background daemon process

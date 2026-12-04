@@ -85,7 +85,11 @@
     "button[aria-label*='Add files' i]",
     "button[aria-label*='Upload' i]",
     "button[aria-label*='上传']",
-    "button[data-test-id='upload-file-button']"
+    "button[data-test-id='upload-file-button']",
+    "button[aria-label*='Add to' i]",
+    "button[aria-label*='Attach' i]",
+    "button[aria-label*='添加']",
+    "button[aria-label*='附件']"
   ],
   "uploadFileOption": [
     "button[data-test-id='local-images-files-uploader-button']",
@@ -170,12 +174,12 @@
     ".model-response-text"
   ],
   "copyResponseButton": [
-    "button[aria-label='Copy']",
     "button[aria-label='Copy response']",
     "button[aria-label*='Copy response' i]",
+    "button[aria-label*='复制回答']",
     "copy-button button",
-    "button[aria-label='复制']",
-    "button[aria-label*='复制回答']"
+    "button[aria-label='Copy']",
+    "button[aria-label='复制']"
   ],
   "canvasPanel": [
     "immersive-panel",
