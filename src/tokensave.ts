@@ -4105,7 +4105,7 @@ export function formatCompactTaskRecord(task: TaskRecord): Record<string, unknow
             accountId: task.result.accountId,
             conversationId: task.result.conversationId,
             mode: task.result.mode,
-            textChars: task.result.text.length,
+            textChars: task.result.fullTextChars ?? task.result.text.length,
             summaryPreview: extractExecutiveSummary(task.result.text, 800),
             media: task.result.media,
             durationMs: task.result.durationMs,

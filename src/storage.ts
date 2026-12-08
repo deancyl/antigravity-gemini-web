@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AccountRecord,
+  AskResult,
   BridgeConfig,
   BridgeError,
   DaemonInfo,
@@ -230,13 +231,74 @@ export function resolveOutputDir(paths: BridgePaths, taskId: string): string {
   return outDir;
 }
 
+function writeTextAtomicSafe(filePath: string, content: string): void {
+  ensureDir(path.dirname(filePath));
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const fd = fs.openSync(tmpPath, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
+}
+
+/**
+ * Cold/hot storage separation: keep state.json lightweight by archiving large task texts (>2KB)
+ * atomically into data/outputs/<taskId>/response-full.txt and keeping a short preview inline.
+ */
+export function externalizeTaskResultText(
+  paths: BridgePaths,
+  taskId: string,
+  result: AskResult,
+  maxInlineChars = 2000,
+): { changed: boolean; result: AskResult } {
+  if (!result || result.fullTextPath || typeof result.text !== "string") {
+    return { changed: false, result };
+  }
+  const threshold = Math.max(500, maxInlineChars);
+  if (result.text.length <= threshold) {
+    return { changed: false, result };
+  }
+  const outDir = resolveOutputDir(paths, taskId);
+  const fullTextPath = assertInsideBaseDir(paths.outputsDir, path.join(outDir, "response-full.txt"));
+  writeTextAtomicSafe(fullTextPath, result.text);
+  const fullTextChars = result.text.length;
+  const preview = `${result.text.slice(0, 600)}\n\n[...完整正文（${fullTextChars} 字符）已归档至 ${fullTextPath}...]`;
+  return {
+    changed: true,
+    result: {
+      ...result,
+      text: preview,
+      fullTextPath,
+      fullTextChars,
+    },
+  };
+}
+
+export function hydrateTaskResultText(paths: BridgePaths, result: AskResult): AskResult {
+  if (!result?.fullTextPath) return result;
+  try {
+    const safePath = assertInsideBaseDir(paths.outputsDir, result.fullTextPath);
+    if (!fs.existsSync(safePath)) return result;
+    const fullText = fs.readFileSync(safePath, "utf8");
+    return {
+      ...result,
+      text: fullText,
+    };
+  } catch {
+    return result;
+  }
+}
+
 export const DEFAULT_CONFIG: BridgeConfig = {
   daemonHost: "127.0.0.1",
   daemonPort: 18790,
   cdpPortBase: 19222,
   preferredBrowser: "chrome",
   chromeExecutablePath: "",
-  windowMode: "headless",
+  windowMode: "minimized",
   language: "en",
   proxyServer: "",
   defaultAccount: "default",
@@ -252,6 +314,11 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   maxGlobalConcurrency: 2,
   minGlobalStaggerMs: 2500,
   minAccountIntervalMs: 5000,
+  mediaMinGlobalStaggerMs: 12000,
+  mediaMinAccountIntervalMs: 25000,
+  generationFailureBackoffMs: 15000,
+  consecutiveGenerationFailureLimit: 2,
+  softFailureBreakerMinutes: 5,
   maxRequestsPerMinute: 6,
   maxRequestsPerHourPerAccount: 30,
   circuitBreakerMinutes: 10,
@@ -349,14 +416,21 @@ export class StateStore {
     return result;
   }
 
-  async pruneHistory(options?: { maxFinishedTasks?: number; outputRetentionDays?: number }): Promise<{
+  async pruneHistory(options?: {
+    maxFinishedTasks?: number;
+    outputRetentionDays?: number;
+    maxInlineTextChars?: number;
+  }): Promise<{
     prunedTasks: number;
     prunedOutputDirs: number;
+    externalizedTasks: number;
   }> {
     const maxFinished = Math.max(20, options?.maxFinishedTasks ?? 200);
     const retentionMs = Math.max(1, options?.outputRetentionDays ?? 7) * 24 * 60 * 60 * 1000;
+    const maxInline = Math.max(500, options?.maxInlineTextChars ?? 2000);
     const now = Date.now();
     let prunedTasks = 0;
+    let externalizedTasks = 0;
 
     await this.mutate((draft) => {
       const finished = Object.values(draft.tasks)
@@ -366,6 +440,21 @@ export class StateStore {
         for (const old of finished.slice(maxFinished)) {
           delete draft.tasks[old.id];
           prunedTasks += 1;
+        }
+      }
+      for (const t of Object.values(draft.tasks)) {
+        if (t.status !== "completed" && t.status !== "failed" && t.status !== "need_auth") continue;
+        if (!t.result || t.result.fullTextPath || typeof t.result.text !== "string") continue;
+        if (t.result.text.length > maxInline) {
+          try {
+            const ext = externalizeTaskResultText(this.paths, t.id, t.result, maxInline);
+            if (ext.changed) {
+              t.result = ext.result;
+              externalizedTasks += 1;
+            }
+          } catch {
+            // Non-fatal: keep inline text if output directory is unwriteable
+          }
         }
       }
     });
@@ -391,7 +480,7 @@ export class StateStore {
         }
       }
     }
-    return { prunedTasks, prunedOutputDirs };
+    return { prunedTasks, prunedOutputDirs, externalizedTasks };
   }
 
   async ensureAccount(rawAccountId: string, label?: string): Promise<AccountRecord> {

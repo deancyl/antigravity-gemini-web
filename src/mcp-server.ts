@@ -183,6 +183,7 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
       timeout_ms: z.number().int().positive().optional().describe("可选等待超时（毫秒）"),
     },
     async ({ prompt, account, model, mode, gem, files, conversation_id, allow_parallel, timeout_ms }) => {
+      const effectiveWaitMs = timeout_ms ?? 155000;
       try {
         return formatResult(
           await client.request(
@@ -199,7 +200,7 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
               ...(allow_parallel === true ? { allowParallel: true } : {}),
               ...(timeout_ms ? { timeoutMs: timeout_ms } : {}),
             },
-            (timeout_ms ?? 240000) + 15000,
+            effectiveWaitMs + 10000,
           ),
         );
       } catch (err) {
@@ -430,11 +431,11 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
         .min(0)
         .max(240000)
         .optional()
-        .describe("混合同步等待上限毫秒数（默认 180000ms，上限 240000ms，超时平滑返回 running 状态不丢失）"),
+        .describe("混合同步等待上限毫秒数（默认 140000ms，留足裕度防撞 MCP 180s 断连；上限 240000ms，超时平滑返回 running 状态）"),
     },
     async (args) => {
       try {
-        const waitMs = args.async ? 0 : (args.wait_ms ?? 180000);
+        const waitMs = args.async ? 0 : (args.wait_ms ?? 140000);
         return formatResult(
           await client.request(
             "POST",
@@ -469,7 +470,7 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
               ...(args.async === true ? { async: true } : {}),
               waitMs,
             },
-            waitMs + 30000,
+            waitMs + 25000,
           ),
         );
       } catch (err) {

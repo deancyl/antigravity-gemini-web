@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   clearAccountQuotaCooldown,
   findNextStaleAccountForReconcile,
@@ -10,11 +12,13 @@ import {
 } from "./account-router.js";
 import { ChromeManager } from "./chrome-manager.js";
 import { ExecutionGuard } from "./execution-guard.js";
-import { extractConversationIdFromUrl, GeminiEngine } from "./gemini-engine.js";
+import { extractConversationIdFromUrl, GeminiEngine, classifyMediaOutcome } from "./gemini-engine.js";
 import { findAvailablePort } from "./port-utils.js";
 import {
   appendLog,
   buildPaths,
+  externalizeTaskResultText,
+  hydrateTaskResultText,
   loadConfig,
   readTextUtf8Sig,
   resolveOutputDir,
@@ -62,6 +66,35 @@ import {
   TokenSavePriority,
   TokenSaveTaskType,
 } from "./types.js";
+
+const DAEMON_LOADED_AT_MS = Date.now();
+
+export function evaluateBuildFreshness(params: {
+  moduleLoadedAtMs: number;
+  artifactPaths: string[];
+  skewGraceMs?: number;
+}): { buildStale: boolean; buildUpdatedAt?: string } {
+  const grace = Math.max(0, params.skewGraceMs ?? 1500);
+  let newestMs = 0;
+  for (const p of params.artifactPaths) {
+    try {
+      if (p && fs.existsSync(p)) {
+        const m = fs.statSync(p).mtimeMs;
+        if (m > newestMs) newestMs = m;
+      }
+    } catch {
+      // ignore stat race during rebuild
+    }
+  }
+  if (newestMs <= 0) {
+    return { buildStale: false };
+  }
+  const stale = newestMs > params.moduleLoadedAtMs + grace;
+  return {
+    buildStale: stale,
+    buildUpdatedAt: new Date(newestMs).toISOString(),
+  };
+}
 
 function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -111,9 +144,11 @@ function normalizeError(err: unknown): { status: number; body: Record<string, un
           ? 401
           : err.code === "ACTIVE_TASKS_RUNNING"
             ? 409
-            : err.code === "TIMEOUT"
-              ? 504
-              : 500;
+            : err.code === "GENERATION_FAILED"
+              ? 502
+              : err.code === "TIMEOUT"
+                ? 504
+                : 500;
     return { status, body: err.toJSON() };
   }
   const msg = err instanceof Error ? err.message : String(err);
@@ -270,6 +305,14 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
 
       // Health endpoint does not require token so probes can verify app identity safely
       if (method === "GET" && pathname === "/api/health") {
+        const currentDir = path.dirname(fileURLToPath(import.meta.url));
+        const freshness = evaluateBuildFreshness({
+          moduleLoadedAtMs: DAEMON_LOADED_AT_MS,
+          artifactPaths: [
+            path.join(currentDir, "gemini-engine.js"),
+            path.join(currentDir, "daemon.js"),
+          ],
+        });
         sendJson(res, 200, {
           ok: true,
           app: "gemini-web-bridge",
@@ -278,6 +321,14 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           port,
           startedAt,
           uptimeSec: Math.round(process.uptime()),
+          buildStale: freshness.buildStale,
+          ...(freshness.buildUpdatedAt ? { buildUpdatedAt: freshness.buildUpdatedAt } : {}),
+          ...(freshness.buildStale
+            ? {
+                buildStaleHint:
+                  "检测到构建产物晚于当前运行中守护进程启动时间，请在空闲时重启/重载 gemini-web-bridge MCP 或守护进程以加载新代码。",
+              }
+            : {}),
           activeSessions: chromeManager.getActiveSessionSummary(),
           guard: guard.getStatus(),
         });
@@ -573,6 +624,20 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             conversationId: record.conversationId,
             allowParallel,
             taskId,
+            onProgress: (progress) => {
+              void store.mutate((draft) => {
+                const t = draft.tasks[taskId];
+                if (!t) return;
+                t.progress = progress;
+                if (progress.conversationId && !t.conversationId) {
+                  t.conversationId = progress.conversationId;
+                }
+                if (progress.conversationUrl && !t.conversationUrl) {
+                  t.conversationUrl = progress.conversationUrl;
+                }
+                t.updatedAt = progress.updatedAt;
+              });
+            },
           });
           await store.mutate((draft) => {
             const t = draft.tasks[taskId];
@@ -581,7 +646,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               t.status = "completed";
               t.conversationId = result.conversationId;
               t.conversationUrl = result.conversationUrl;
-              t.result = result;
+              t.result = externalizeTaskResultText(paths, taskId, result).result;
               t.updatedAt = new Date().toISOString();
             }
           });
@@ -657,7 +722,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               t.status = "awaiting_confirmation";
             } else if (resPlan.completedResult) {
               t.status = "completed";
-              t.result = resPlan.completedResult;
+              t.result = externalizeTaskResultText(paths, taskId, resPlan.completedResult).result;
             }
             t.updatedAt = new Date().toISOString();
           });
@@ -1225,7 +1290,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               t.progress = undefined;
               t.conversationId = askResult.conversationId;
               t.conversationUrl = askResult.conversationUrl;
-              t.result = askResult;
+              t.result = externalizeTaskResultText(paths, taskId, askResult).result;
               t.tokenSave = digest;
               t.updatedAt = new Date().toISOString();
             }
@@ -1325,6 +1390,10 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         }
 
         if (currentTask.status === "completed" && currentTask.tokenSave) {
+          const fullText =
+            responseMode === "full" && currentTask.result
+              ? hydrateTaskResultText(paths, currentTask.result).text
+              : undefined;
           sendJson(res, 200, {
             ok: true,
             status: "completed",
@@ -1333,9 +1402,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               responseMode === "full"
                 ? currentTask.tokenSave
                 : compactTokenSaveDigestForOutput(currentTask.tokenSave),
-            ...(responseMode === "full" && currentTask.result
-              ? { fullText: currentTask.result.text }
-              : {}),
+            ...(fullText !== undefined ? { fullText } : {}),
           });
           return;
         }
@@ -1751,7 +1818,11 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
           (compactParam !== "false" && compactParam !== "0" && task.type === "tokensave");
         sendJson(res, 200, {
           ok: true,
-          task: useCompact ? formatCompactTaskRecord(task) : task,
+          task: useCompact
+            ? formatCompactTaskRecord(task)
+            : task.result?.fullTextPath
+              ? { ...task, result: hydrateTaskResultText(paths, task.result) }
+              : task,
         });
         return;
       }
@@ -1812,9 +1883,20 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
     reconcileTimer.unref();
   }
 
+  let pruneTimer: NodeJS.Timeout | null = setInterval(() => {
+    if (shuttingDown) return;
+    if (guard.getStatus().activeCount > 0) return;
+    void store.pruneHistory().catch(() => {});
+  }, 6 * 60 * 60 * 1000);
+  pruneTimer.unref();
+
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (pruneTimer) {
+      clearInterval(pruneTimer);
+      pruneTimer = null;
+    }
     if (reconcileTimer) {
       clearInterval(reconcileTimer);
       reconcileTimer = null;
@@ -1847,11 +1929,11 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
   });
 
   await store.pruneHistory().then((pruned) => {
-    if (pruned.prunedTasks > 0 || pruned.prunedOutputDirs > 0) {
+    if (pruned.prunedTasks > 0 || pruned.prunedOutputDirs > 0 || pruned.externalizedTasks > 0) {
       appendLog(
         paths,
         "INFO",
-        `Startup history prune: removed ${pruned.prunedTasks} old task(s) and ${pruned.prunedOutputDirs} expired output dir(s)`,
+        `Startup history prune: removed ${pruned.prunedTasks} old task(s), externalized ${pruned.externalizedTasks} heavy text(s), and ${pruned.prunedOutputDirs} expired output dir(s)`,
       );
     }
   }).catch(() => {});
@@ -1859,22 +1941,23 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
   appendLog(paths, "INFO", `Daemon listening on http://${host}:${port} (pid=${process.pid})`);
 
   if (recoverIds.length > 0) {
-    void recoverInterruptedTasks(paths, store, host, port, token, recoverIds);
+    void recoverInterruptedTasks(paths, store, engine, host, port, token, recoverIds);
   }
 
   return { host, port, token, stop: shutdown };
 }
 
 /**
- * Pure reaper: tokensave tasks interrupted mid-run that already have a Gemini conversation become
- * "recovering" (returned for auto-harvest); everything else queued/running is failed as before.
+ * Pure reaper: running tasks interrupted mid-run that already have a Gemini conversation become
+ * "recovering" (auto-harvested with zero extra quota on startup); queued tasks or tasks without
+ * a conversation are failed to avoid infinite polling.
  */
 export function reapInterruptedTasks(tasks: Record<string, TaskRecord>, nowIso: string): string[] {
   const recover: string[] = [];
   for (const task of Object.values(tasks)) {
     if (task.status !== "queued" && task.status !== "running" && task.status !== "recovering") continue;
     task.updatedAt = nowIso;
-    if (task.type === "tokensave" && task.status !== "queued" && (task.conversationId || task.conversationUrl)) {
+    if (task.status !== "queued" && (task.conversationId || task.conversationUrl)) {
       task.status = "recovering";
       recover.push(task.id);
       continue;
@@ -1891,6 +1974,7 @@ export function reapInterruptedTasks(tasks: Record<string, TaskRecord>, nowIso: 
 async function recoverInterruptedTasks(
   paths: ReturnType<typeof buildPaths>,
   store: StateStore,
+  engine: GeminiEngine,
   host: string,
   port: number,
   token: string,
@@ -1898,21 +1982,56 @@ async function recoverInterruptedTasks(
 ): Promise<void> {
   for (const id of ids) {
     let errMsg = "";
+    const snapTask = store.getSnapshot().tasks[id];
     try {
-      const resp = await fetch(`http://${host}:${port}/api/tokensave/harvest`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-bridge-token": token },
-        body: JSON.stringify({ taskId: id }),
-      });
-      if (resp.ok) {
+      if (snapTask?.type === "tokensave") {
+        const resp = await fetch(`http://${host}:${port}/api/tokensave/harvest`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-bridge-token": token },
+          body: JSON.stringify({ taskId: id }),
+        });
+        if (resp.ok) {
+          await store.mutate((draft) => {
+            const t = draft.tasks[id];
+            if (t?.tokenSave) (t.tokenSave as unknown as Record<string, unknown>).recoveredAfterRestart = true;
+          });
+          appendLog(paths, "INFO", `Recovered interrupted task ${id} via harvest after restart`);
+          continue;
+        }
+        errMsg = `HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
+      } else if (snapTask) {
+        const convTarget = snapTask.conversationUrl || snapTask.conversationId || "";
+        const askResult = await engine.harvestConversation({
+          account: snapTask.accountId,
+          conversationId: convTarget,
+          mode: snapTask.mode,
+          taskId: id,
+        });
+        const mediaOutcome = classifyMediaOutcome({
+          mode: snapTask.mode,
+          text: askResult.text,
+          mediaCount: askResult.media.length,
+          quotaWarning: askResult.quotaWarning,
+        });
+        if (mediaOutcome.kind !== "ok") {
+          throw new BridgeError(
+            mediaOutcome.kind === "quota_exceeded" ? "QUOTA_EXCEEDED" : "GENERATION_FAILED",
+            mediaOutcome.reason || askResult.text.slice(0, 200),
+          );
+        }
         await store.mutate((draft) => {
           const t = draft.tasks[id];
-          if (t?.tokenSave) (t.tokenSave as unknown as Record<string, unknown>).recoveredAfterRestart = true;
+          if (!t) return;
+          t.status = "completed";
+          t.accountId = askResult.accountId;
+          t.conversationId = askResult.conversationId;
+          t.conversationUrl = askResult.conversationUrl;
+          t.result = externalizeTaskResultText(paths, id, askResult).result;
+          t.updatedAt = new Date().toISOString();
         });
-        appendLog(paths, "INFO", `Recovered interrupted task ${id} via harvest after restart`);
+        appendLog(paths, "INFO", `Recovered interrupted ${snapTask.mode} task ${id} via harvest after restart`);
         continue;
       }
-      errMsg = `HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
     } catch (err) {
       errMsg = err instanceof Error ? err.message : String(err);
     }
@@ -1923,7 +2042,7 @@ async function recoverInterruptedTasks(
       t.updatedAt = new Date().toISOString();
       t.error = {
         code: "INTERNAL_ERROR",
-        message: `守护进程重启后自动回收失败，请用 tokensave-harvest --task-id ${id} 重试: ${errMsg}`,
+        message: `守护进程重启后自动回收失败，请查看对话 ${t.conversationUrl || t.conversationId || ""} 或重试: ${errMsg}`,
         details: {
           ...(t.conversationId ? { conversationId: t.conversationId } : {}),
           ...(t.conversationUrl ? { recoverableConversationUrl: t.conversationUrl } : {}),

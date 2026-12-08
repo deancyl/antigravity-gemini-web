@@ -10,7 +10,7 @@ import {
   resolveAccountCandidates,
 } from "./account-router.js";
 import { ChromeManager, ManagedChromeSession } from "./chrome-manager.js";
-import { ExecutionGuard } from "./execution-guard.js";
+import { ExecutionGuard, isHeavyMediaMode } from "./execution-guard.js";
 import {
   appendLog,
   BridgePaths,
@@ -18,6 +18,7 @@ import {
   resolveOutputDir,
   StateStore,
 } from "./storage.js";
+import { isShortModelRefusal } from "./tokensave.js";
 import {
   AccountRefreshSummary,
   AccountTier,
@@ -38,6 +39,367 @@ const TRANSIENT_GEMINI_CODE_DOWNLOAD_RE = /^gemini-code-\d+\.[a-z0-9]+$/i;
 
 export function isTransientCodeSnippetDownloadName(filename: string): boolean {
   return TRANSIENT_GEMINI_CODE_DOWNLOAD_RE.test(path.basename(filename.trim()));
+}
+
+const MEDIA_QUOTA_OR_CAPACITY_RE =
+  /reached your.*limit|usage limit|daily limit|image generation limit|video generation limit|unusually high traffic|full capacity|try again later|已达上限|额度已用完|达到.*上限|繁忙|稍后再试/i;
+const MEDIA_TRANSIENT_SERVICE_ERROR_RE =
+  /sorry,\s*something went wrong|seem to be encountering an error|encountered an error doing what you asked|having a hard time fulfilling your request|please try your request again|could you try again|can i try something else/i;
+const MEDIA_MODE_SLIP_RE =
+  /我(?:只是)?一个(?:语言模型|文本\s*ai|人工智能|ai)|身为一个语言模型|这超出了我的设计用途|无法提供这方面的帮助|在这方面没法帮到你|i'm just a text\s*ai|as a (?:text\s*ai|language model)|can't create (?:images|videos)|cannot generate (?:images|videos)|无法生成(?:图片|视频)/i;
+const MEDIA_POLICY_REFUSAL_RE =
+  /i'm sorry|sorry,|can't generate|cannot generate|unable to (?:generate|create|fulfill)|violates|policy|抱歉|无法生成/i;
+const VIDEO_PLAYER_PLACEHOLDER_RE = /your video is ready|0:\d{2}\s*\/\s*0:\d{2}/i;
+
+export type MediaFailureKind =
+  | "ok"
+  | "quota_exceeded"
+  | "transient_service_error"
+  | "mode_not_activated"
+  | "safety_or_refusal"
+  | "missing_media_after_ready";
+
+export function isVideoWaitingForMediaText(text: string): boolean {
+  return VIDEO_PLAYER_PLACEHOLDER_RE.test((text || "").trim());
+}
+
+export function isExplicitMediaErrorOrRefusalText(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t) return false;
+  return (
+    MEDIA_QUOTA_OR_CAPACITY_RE.test(t) ||
+    MEDIA_TRANSIENT_SERVICE_ERROR_RE.test(t) ||
+    MEDIA_MODE_SLIP_RE.test(t) ||
+    (t.length < 400 && (MEDIA_POLICY_REFUSAL_RE.test(t) || isShortModelRefusal(t)))
+  );
+}
+
+export function classifyMediaOutcome(params: {
+  mode: InteractionMode;
+  text: string;
+  mediaCount: number;
+  quotaWarning?: string;
+}): { kind: MediaFailureKind; retryable: boolean; shouldCooldown: boolean; reason?: string } {
+  if ((params.mode !== "image" && params.mode !== "video") || params.mediaCount > 0) {
+    return { kind: "ok", retryable: false, shouldCooldown: false };
+  }
+  const text = (params.text || "").trim();
+  const combined = `${params.quotaWarning ?? ""} ${text}`.trim();
+  if (MEDIA_QUOTA_OR_CAPACITY_RE.test(combined)) {
+    return {
+      kind: "quota_exceeded",
+      retryable: true,
+      shouldCooldown: true,
+      reason: combined.slice(0, 200),
+    };
+  }
+  if (isVideoWaitingForMediaText(text)) {
+    return {
+      kind: "missing_media_after_ready",
+      retryable: true,
+      shouldCooldown: false,
+      reason: "页面已显示视频就绪占位，但未捕获或下载到视频文件。",
+    };
+  }
+  if (MEDIA_TRANSIENT_SERVICE_ERROR_RE.test(text)) {
+    return {
+      kind: "transient_service_error",
+      retryable: true,
+      shouldCooldown: false,
+      reason: text.slice(0, 200),
+    };
+  }
+  if (MEDIA_MODE_SLIP_RE.test(text) || isShortModelRefusal(text)) {
+    return {
+      kind: "mode_not_activated",
+      retryable: true,
+      shouldCooldown: false,
+      reason: text.slice(0, 200),
+    };
+  }
+  if (MEDIA_POLICY_REFUSAL_RE.test(text)) {
+    return {
+      kind: "safety_or_refusal",
+      retryable: false,
+      shouldCooldown: false,
+      reason: text.slice(0, 200),
+    };
+  }
+  return {
+    kind: "transient_service_error",
+    retryable: true,
+    shouldCooldown: false,
+    reason: text ? text.slice(0, 200) : `未生成或下载到任何 ${params.mode} 媒体文件`,
+  };
+}
+
+export function resolveEffectiveModelForMode(params: {
+  mode: InteractionMode;
+  requestedModel?: string;
+  currentVisibleModel?: string;
+  isContinuedConversation?: boolean;
+}): { modelToSelect?: string; autoSwitchedFrom?: string } {
+  if (params.requestedModel && params.requestedModel.trim()) {
+    return { modelToSelect: params.requestedModel.trim() };
+  }
+  if (params.isContinuedConversation) {
+    return {};
+  }
+  if (
+    params.mode === "video" &&
+    params.currentVisibleModel &&
+    /neon|deeper\s*analysis|carbon|code/i.test(params.currentVisibleModel)
+  ) {
+    return {
+      modelToSelect: "Everyday help",
+      autoSwitchedFrom: params.currentVisibleModel,
+    };
+  }
+  return {};
+}
+
+export function computeDefaultIdleTimeoutMs(
+  mode: InteractionMode,
+  timeoutMs: number,
+  overrideMs?: number,
+): number {
+  const byMode =
+    mode === "video" ? 300_000 : mode === "task" || mode === "deep_research" ? 180_000 : 150_000;
+  return Math.min(timeoutMs, Math.max(45_000, overrideMs ?? byMode));
+}
+
+export function buildComposerModeActiveSelectors(mode: "image" | "video"): string[] {
+  if (mode === "image") {
+    return [
+      "input-area-v2 button[aria-label*='Remove Images' i]",
+      "input-area-v2 button[aria-label*='Deselect Images' i]",
+      "input-area-v2 button[aria-label*='Deselect Image' i]",
+      ".input-area-container button[aria-label*='Remove Images' i]",
+      ".input-area-container button[aria-label*='Deselect Images' i]",
+      "button[aria-label*='Remove Images' i]",
+      "button[aria-label*='Deselect Images' i]",
+      "input-area-v2 button:has-text('Images')",
+      ".input-area-container button:has-text('Images')",
+      "input-area-v2 button:has-text('图片')",
+    ];
+  }
+  return [
+    "input-area-v2 button[aria-label*='Deselect Videos' i]",
+    "input-area-v2 button[aria-label*='Remove Videos' i]",
+    "input-area-v2 button[aria-label*='Deselect Video' i]",
+    ".input-area-container button[aria-label*='Deselect Videos' i]",
+    ".input-area-container button[aria-label*='Remove Videos' i]",
+    "button[aria-label*='Deselect Videos' i]",
+    "button[aria-label*='Remove Videos' i]",
+    "button[aria-label*='Deselect Video' i]",
+  ];
+}
+
+export function findNewConversationIdFromSidebar(
+  currentIds: string[],
+  beforeIds: ReadonlySet<string>,
+): string | null {
+  for (const id of currentIds) {
+    if (id && !beforeIds.has(id)) {
+      return id;
+    }
+  }
+  return null;
+}
+
+export function doesPageTextMatchPromptFingerprint(pageText: string, prompt: string): boolean {
+  const normPrompt = prompt.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!normPrompt) return true;
+  const normPage = pageText.replace(/\s+/g, " ").trim().toLowerCase();
+  const anchorLong = normPrompt.slice(0, Math.min(48, normPrompt.length));
+  if (normPage.includes(anchorLong)) return true;
+  if (normPrompt.length >= 24) {
+    return normPage.includes(normPrompt.slice(0, 24));
+  }
+  return false;
+}
+
+export function shouldRunShadowProbe(params: {
+  mode: InteractionMode;
+  elapsedMs: number;
+  lastProbeAt: number;
+  nowMs: number;
+  liveTextLen: number;
+  isWaitingPlaceholder?: boolean;
+}): boolean {
+  if (params.mode !== "video" && params.mode !== "image") return false;
+  if (params.liveTextLen > 0 && !params.isWaitingPlaceholder) return false;
+  const firstThresholdMs = params.mode === "video" ? 60_000 : 45_000;
+  if (params.elapsedMs < firstThresholdMs) return false;
+  const intervalMs = params.mode === "video" ? 25_000 : 20_000;
+  return params.lastProbeAt === 0 || params.nowMs - params.lastProbeAt >= intervalMs;
+}
+
+const REDO_MENU_EXCLUDE_RE =
+  /personalize|personalized|个性化|custom|switch|model|模型|shorter|longer|simpler|casual|professional|neon|carbon|hydrogen|\bpro\b|flash|thinking|modify|修改|copy|复制|share|分享/i;
+
+const REDO_MENU_EXACT_RE = /^(?:try again|redo|regenerate|retry|重试|重新生成|再试一次)$/i;
+const REDO_MENU_SAFE_MATCH_RE = /\b(?:try again|redo|regenerate|retry)\b|重试|重新生成|再试一次/i;
+
+export function pickRedoMenuItemIndex(labels: string[]): number {
+  const cleaned = labels.map((l) => l.replace(/\s+/g, " ").trim());
+  for (let i = 0; i < cleaned.length; i++) {
+    const label = cleaned[i];
+    if (!label || REDO_MENU_EXCLUDE_RE.test(label)) continue;
+    if (REDO_MENU_EXACT_RE.test(label)) return i;
+  }
+  for (let i = 0; i < cleaned.length; i++) {
+    const label = cleaned[i];
+    if (!label || REDO_MENU_EXCLUDE_RE.test(label)) continue;
+    if (REDO_MENU_SAFE_MATCH_RE.test(label)) return i;
+  }
+  return -1;
+}
+
+export function isSafeRedoButtonDescriptor(desc: { ariaLabel?: string | null; iconName?: string | null }): boolean {
+  const label = (desc.ariaLabel || "").replace(/\s+/g, " ").trim();
+  const icon = (desc.iconName || "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (
+    label &&
+    /copy|复制|share|分享|more|更多|download|下载|thumb|good|bad|personalize|个性化|caption|mute|play/i.test(label)
+  ) {
+    return false;
+  }
+  if (icon && /content_copy|share|more_horiz|more_vert|download|thumb|auto_awesome|subtitles|volume|play/.test(icon)) {
+    return false;
+  }
+  if (icon === "refresh" || icon === "autorenew" || icon === "replay") return true;
+  if (label && /\b(?:redo|try again|regenerate|retry)\b|重试|重新生成|再试一次/i.test(label)) return true;
+  return false;
+}
+
+export function shouldAttemptInPageMediaRedo(params: {
+  mode: InteractionMode;
+  failureKind: MediaFailureKind;
+  attemptIndex: number;
+  maxRetries?: number;
+}): boolean {
+  if (params.mode !== "video" && params.mode !== "image") return false;
+  if (params.failureKind !== "transient_service_error") return false;
+  const max = Math.max(0, params.maxRetries ?? 1);
+  return params.attemptIndex < max;
+}
+
+export function buildNaturalClickPoint(
+  box: { x: number; y: number; width: number; height: number },
+  rx = Math.random(),
+  ry = Math.random(),
+): { x: number; y: number } {
+  const clamp01 = (v: number): number => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0.5));
+  const fx = 0.35 + clamp01(rx) * 0.3;
+  const fy = 0.35 + clamp01(ry) * 0.3;
+  return {
+    x: Math.round(box.x + box.width * fx),
+    y: Math.round(box.y + box.height * fy),
+  };
+}
+
+export function computePromptInputPlan(
+  prompt: string,
+):
+  | { strategy: "keystrokes"; lines: string[] }
+  | { strategy: "chunked_keyboard"; chunks: string[] } {
+  const normalized = prompt.replace(/\r\n/g, "\n");
+  if (normalized.length <= 600) {
+    return { strategy: "keystrokes", lines: normalized.split("\n") };
+  }
+  const paragraphs = normalized.split("\n");
+  const chunks: string[] = [];
+  let buf = "";
+  for (let i = 0; i < paragraphs.length; i++) {
+    const piece = paragraphs[i];
+    if (buf.length > 0 && buf.length + piece.length + 1 > 480) {
+      chunks.push(buf);
+      buf = piece;
+    } else {
+      buf = buf.length > 0 ? `${buf}\n${piece}` : piece;
+    }
+    if (buf.length > 480) {
+      chunks.push(buf);
+      buf = "";
+    }
+  }
+  if (buf.length > 0 || chunks.length === 0) {
+    chunks.push(buf);
+  }
+  return { strategy: "chunked_keyboard", chunks };
+}
+
+export function isRetryableChatSoftFailure(text: string): boolean {
+  const t = (text || "").replace(/\s+/g, " ").trim();
+  if (!t || t.length >= 320) return false;
+  return (
+    MEDIA_TRANSIENT_SERVICE_ERROR_RE.test(t) ||
+    MEDIA_MODE_SLIP_RE.test(t) ||
+    isShortModelRefusal(t)
+  );
+}
+
+export function shouldAttemptInPageRedo(params: {
+  mode: InteractionMode;
+  failureKind?: MediaFailureKind;
+  text?: string;
+  attemptIndex: number;
+  maxRetries?: number;
+}): boolean {
+  const max = Math.max(0, params.maxRetries ?? 1);
+  if (params.attemptIndex >= max) return false;
+  if (params.mode === "video" || params.mode === "image") {
+    return (
+      params.failureKind === "transient_service_error" ||
+      params.failureKind === "mode_not_activated"
+    );
+  }
+  if (params.mode === "chat") {
+    return isRetryableChatSoftFailure(params.text ?? "");
+  }
+  return false;
+}
+
+export function isRealQuotaWarningText(text: string): boolean {
+  const norm = text.replace(/\s+/g, " ").trim();
+  if (!norm) return false;
+  if (/didn'?t count toward your limit|does not count toward your limit|不会计入.*限额/i.test(norm)) {
+    return false;
+  }
+  return /limit|quota|上限|额度|降级|switched to|try again later|unavailable/i.test(norm);
+}
+
+export function shouldSkipClipboardExtractForMode(mode: InteractionMode): boolean {
+  return mode === "image" || mode === "video";
+}
+
+export function decideNewChatNavigationStrategy(params: {
+  currentUrl: string;
+  targetUrl: string;
+  targetIsNewChat: boolean;
+  warmTurns: number;
+  lastRunFailed: boolean;
+  forceFresh: boolean;
+  maxWarmTurns?: number;
+}): "cold_goto" | "warm_new_chat" | "stay" {
+  const maxWarm = Math.max(1, params.maxWarmTurns ?? 5);
+  if (params.forceFresh || !params.targetIsNewChat || params.lastRunFailed || params.warmTurns >= maxWarm) {
+    return "cold_goto";
+  }
+  const cur = (params.currentUrl || "").trim();
+  if (!cur || cur === "about:blank" || !cur.startsWith("https://gemini.google.com/app")) {
+    return "cold_goto";
+  }
+  const targetBase = params.targetUrl.split("?")[0];
+  if (
+    params.warmTurns === 0 &&
+    !hasRealConversationIdInUrl(cur) &&
+    cur.startsWith(targetBase)
+  ) {
+    return "stay";
+  }
+  return "warm_new_chat";
 }
 
 const DOM_FALLBACK_NOISE_LINE_RE =
@@ -256,6 +618,7 @@ export class GeminiEngine {
   private readonly store: StateStore;
   private readonly chromeManager: ChromeManager;
   private readonly guard: ExecutionGuard;
+  private readonly sessionWarmState = new Map<string, { warmTurns: number; lastRunFailed: boolean }>();
 
   constructor(
     paths: BridgePaths,
@@ -394,13 +757,23 @@ export class GeminiEngine {
   private async detectQuotaWarning(page: Page, selectors: SelectorsConfig): Promise<string | undefined> {
     for (const sel of selectors.quotaToastIndicators) {
       try {
-        const loc = page.locator(sel).first();
-        if (await loc.isVisible({ timeout: 250 }).catch(() => false)) {
+        const matches = page.locator(sel);
+        const count = Math.min(await matches.count().catch(() => 0), 8);
+        for (let i = 0; i < count; i++) {
+          const loc = matches.nth(i);
+          if (!(await loc.isVisible({ timeout: 200 }).catch(() => false))) continue;
+          const insideSidebar = await loc
+            .evaluate((el) =>
+              Boolean(
+                el.closest(
+                  "bard-sidenav, side-navigation-v2, nav, [role='navigation'], conversations-list, .conversations-container, a[href*='/app/']",
+                ),
+              ),
+            )
+            .catch(() => false);
+          if (insideSidebar) continue;
           const text = (await loc.innerText().catch(() => "")).trim();
-          if (
-            text &&
-            /limit|quota|上限|额度|降级|switched to|try again later|unavailable/i.test(text)
-          ) {
+          if (isRealQuotaWarningText(text)) {
             return text;
           }
         }
@@ -420,20 +793,86 @@ export class GeminiEngine {
     const page = session.page;
     const currentUrl = page.url();
     const targetIsNewChat = !targetUrl.includes("/app/") && !targetUrl.includes("/gem/");
-    const shouldNavigate =
-      forceFresh ||
-      !currentUrl ||
-      currentUrl === "about:blank" ||
-      !currentUrl.startsWith(targetUrl.split("?")[0]) ||
-      (targetIsNewChat && hasRealConversationIdInUrl(currentUrl)) ||
-      targetUrl.includes("/app/") ||
-      targetUrl.includes("/gem/");
+    const warmState = this.sessionWarmState.get(session.accountId) ?? {
+      warmTurns: 0,
+      lastRunFailed: false,
+    };
+    const navStrategy = decideNewChatNavigationStrategy({
+      currentUrl,
+      targetUrl,
+      targetIsNewChat,
+      warmTurns: warmState.warmTurns,
+      lastRunFailed: warmState.lastRunFailed,
+      forceFresh,
+    });
 
-    if (shouldNavigate) {
-      await page.goto(targetUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: this.config.navigationTimeoutMs,
-      });
+    let shouldColdGoto = navStrategy === "cold_goto";
+    if (navStrategy === "warm_new_chat") {
+      const newChatBtn = await findFirstVisible(
+        page,
+        [
+          "button[data-test-id='new-chat-button']",
+          "a[data-test-id='new-chat-button']",
+          "button[aria-label*='New chat' i]",
+          "a[aria-label*='New chat' i]",
+          "button[aria-label*='新对话']",
+          "a[aria-label*='新对话']",
+          "bard-sidenav a[href='/app']",
+          "side-navigation-v2 a[href='/app']",
+        ],
+        1200,
+      );
+      if (newChatBtn) {
+        await this.dismissOnboardingModal(page);
+        await this.dismissOverlays(page);
+        await this.humanMoveAndClick(page, newChatBtn.locator, { timeout: 5000 }).catch(() => undefined);
+        await this.humanJitterSleep(650, 950);
+        await this.dismissOnboardingModal(page);
+        await this.dismissOverlays(page);
+        const promptLoc = await findFirstVisible(page, selectors.promptInput, 2500);
+        const boxTextLen = promptLoc
+          ? await promptLoc.locator
+              .evaluate((el) => ((el as HTMLElement).innerText || el.textContent || "").trim().length)
+              .catch(() => 1)
+          : 1;
+        if (!hasRealConversationIdInUrl(page.url()) && promptLoc && boxTextLen === 0) {
+          appendLog(
+            this.paths,
+            "INFO",
+            `Account '${session.accountId}': reused warm SPA tab via New chat (warmTurns=${warmState.warmTurns})`,
+          );
+          shouldColdGoto = false;
+        } else {
+          shouldColdGoto = true;
+        }
+      } else {
+        shouldColdGoto = true;
+      }
+    }
+
+    if (shouldColdGoto) {
+      let lastGotoErr: unknown;
+      for (let navAttempt = 0; navAttempt < 2; navAttempt++) {
+        try {
+          await page.goto(targetUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: this.config.navigationTimeoutMs,
+          });
+          lastGotoErr = undefined;
+          break;
+        } catch (err) {
+          lastGotoErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (navAttempt === 0 && /ERR_TIMED_OUT|ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET/i.test(msg)) {
+            appendLog(this.paths, "WARN", `page.goto transient error (${msg.slice(0, 100)}), retrying once...`);
+            await sleep(1200);
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastGotoErr) throw lastGotoErr;
+      this.sessionWarmState.set(session.accountId, { warmTurns: 0, lastRunFailed: false });
       await sleep(1200);
     }
 
@@ -609,23 +1048,55 @@ export class GeminiEngine {
     });
   }
 
+  private async humanJitterSleep(minMs: number, maxMs: number): Promise<void> {
+    const low = Math.max(0, minMs);
+    const high = Math.max(low, maxMs);
+    const ms = Math.round(low + Math.random() * (high - low));
+    if (ms > 0) await sleep(ms);
+  }
+
+  private async humanMoveAndClick(
+    page: Page,
+    locator: Locator,
+    options?: { timeout?: number; force?: boolean; steps?: number },
+  ): Promise<void> {
+    await locator.scrollIntoViewIfNeeded().catch(() => undefined);
+    const box = await locator.boundingBox().catch(() => null);
+    if (box && box.width > 4 && box.height > 4) {
+      const target = buildNaturalClickPoint(box);
+      const steps = options?.steps ?? 6 + Math.floor(Math.random() * 6);
+      await page.mouse.move(target.x, target.y, { steps }).catch(() => undefined);
+      await this.humanJitterSleep(60, 140);
+      await locator.click({
+        timeout: options?.timeout,
+        force: options?.force,
+        position: {
+          x: Math.max(2, Math.min(box.width - 2, target.x - box.x)),
+          y: Math.max(2, Math.min(box.height - 2, target.y - box.y)),
+        },
+      });
+      return;
+    }
+    await locator.click(options);
+  }
+
   private async selectModelOnPage(
     page: Page,
     selectors: SelectorsConfig,
     requestedModel: string,
     taskId: string,
   ): Promise<string> {
-    const picker = await findFirstVisible(page, selectors.modelPickerButton, 3000);
+    const picker = await findFirstVisible(page, selectors.modelPickerButton, 8000);
     if (!picker) {
       const diag = await this.captureDiagnostics(page, taskId, "model_picker_missing");
-      throw new BridgeError("SELECTOR_FAILED", "未找到页面左上角的模型切换按钮。", diag);
+      throw new BridgeError("SELECTOR_FAILED", "未找到模型切换按钮（页面可能仍在水合加载或布局已更新）。", diag);
     }
 
     const currentText = (await picker.locator.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
     const targetLower = requestedModel.trim().toLowerCase();
 
-    await picker.locator.click();
-    await sleep(500);
+    await this.humanMoveAndClick(page, picker.locator);
+    await this.humanJitterSleep(420, 650);
 
     const seenNames: string[] = [];
     let exactMatch: { locator: Locator; name: string } | null = null;
@@ -676,8 +1147,8 @@ export class GeminiEngine {
       );
     }
 
-    await chosen.locator.click();
-    await sleep(450);
+    await this.humanMoveAndClick(page, chosen.locator);
+    await this.humanJitterSleep(380, 580);
     return chosen.name;
   }
 
@@ -690,8 +1161,8 @@ export class GeminiEngine {
     const picker = await findFirstVisible(page, selectors.modelPickerButton, 2500);
     if (!picker) return undefined;
 
-    await picker.locator.click().catch(() => undefined);
-    await sleep(450);
+    await this.humanMoveAndClick(page, picker.locator).catch(() => undefined);
+    await this.humanJitterSleep(400, 580);
 
     const triggerSelectors = selectors.thinkingLevelTrigger ?? [
       "gem-menu-item[role='menuitem']:has-text('Thinking level')",
@@ -721,8 +1192,8 @@ export class GeminiEngine {
           if (!pattern.test(text)) continue;
           const alreadyChecked = (await item.getAttribute("aria-checked").catch(() => null)) === "true";
           if (!alreadyChecked) {
-            await item.click({ force: true }).catch(() => undefined);
-            await sleep(350);
+            await this.humanMoveAndClick(page, item, { force: true }).catch(() => undefined);
+            await this.humanJitterSleep(300, 450);
           }
           await page.keyboard.press("Escape").catch(() => undefined);
           return true;
@@ -745,8 +1216,8 @@ export class GeminiEngine {
         appendLog(this.paths, "INFO", `Task ${taskId}: selected thinking level '${level}'`);
         return level;
       }
-      await trigger.locator.click().catch(() => undefined);
-      await sleep(300);
+      await this.humanMoveAndClick(page, trigger.locator).catch(() => undefined);
+      await this.humanJitterSleep(260, 420);
       if (await tryPick()) {
         appendLog(this.paths, "INFO", `Task ${taskId}: selected thinking level '${level}'`);
         return level;
@@ -762,17 +1233,35 @@ export class GeminiEngine {
       ".cdk-overlay-pane button:has-text('Try it')",
       ".cdk-overlay-pane button:has-text('Got it')",
       ".cdk-overlay-pane button:has-text('Continue')",
+      ".cdk-overlay-pane button:has-text('Dismiss')",
+      ".cdk-overlay-pane button:has-text('Skip')",
+      ".cdk-overlay-pane button:has-text('No thanks')",
+      ".cdk-overlay-pane button:has-text('Not now')",
+      ".cdk-overlay-pane button:has-text('Close')",
+      ".cdk-overlay-pane button:has-text('OK')",
       ".cdk-overlay-pane button:has-text('试试看')",
       ".cdk-overlay-pane button:has-text('立即体验')",
       ".cdk-overlay-pane button:has-text('知道了')",
+      ".cdk-overlay-pane button:has-text('关闭')",
+      ".cdk-overlay-pane button:has-text('跳过')",
+      ".cdk-overlay-pane button[aria-label*='Close' i]",
+      ".cdk-overlay-pane button[aria-label*='Dismiss' i]",
+      ".cdk-overlay-pane button[aria-label*='关闭']",
+      ".cdk-overlay-pane button[mat-dialog-close]",
       "mat-dialog-container button:has-text('Try it')",
       "mat-dialog-container button:has-text('Got it')",
+      "mat-dialog-container button[aria-label*='Close' i]",
+      "mat-dialog-container button[mat-dialog-close]",
     ];
-    const btn = await findFirstVisible(page, modalSelectors, 1200);
-    if (!btn) return false;
-    await btn.locator.click().catch(() => undefined);
-    await sleep(600);
-    return true;
+    let dismissedAny = false;
+    for (let round = 0; round < 3; round++) {
+      const btn = await findFirstVisible(page, modalSelectors, round === 0 ? 1200 : 400);
+      if (!btn) break;
+      await this.humanMoveAndClick(page, btn.locator, { timeout: 3000 }).catch(() => undefined);
+      dismissedAny = true;
+      await this.humanJitterSleep(420, 620);
+    }
+    return dismissedAny;
   }
 
   private async dismissOverlays(page: Page): Promise<void> {
@@ -781,6 +1270,14 @@ export class GeminiEngine {
       if (overlayCount === 0) return;
       await page.keyboard.press("Escape").catch(() => undefined);
       await sleep(250);
+    }
+    if ((await page.locator(".cdk-overlay-pane").count().catch(() => 0)) > 0) {
+      await this.dismissOnboardingModal(page);
+    }
+    const backdrop = page.locator(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing").first();
+    if (await backdrop.isVisible().catch(() => false)) {
+      await backdrop.click({ position: { x: 8, y: 8 }, force: true, timeout: 2000 }).catch(() => undefined);
+      await sleep(300);
     }
   }
 
@@ -811,8 +1308,8 @@ export class GeminiEngine {
           ];
           const chatBtn = await findFirstVisible(page, chatChipSelectors, 1500);
           if (chatBtn) {
-            await chatBtn.locator.click().catch(() => undefined);
-            await sleep(500);
+            await this.humanMoveAndClick(page, chatBtn.locator).catch(() => undefined);
+            await this.humanJitterSleep(420, 620);
             await this.dismissOnboardingModal(page);
             await this.dismissOverlays(page);
           }
@@ -864,28 +1361,17 @@ export class GeminiEngine {
           { mode },
         );
       }
-      await taskBtn.locator.click();
-      await sleep(700);
+      await this.humanMoveAndClick(page, taskBtn.locator);
+      await this.humanJitterSleep(600, 850);
       await this.dismissOnboardingModal(page);
       await this.dismissOverlays(page);
       return;
     }
-    // In continued conversations, Gemini keeps the active mode chip mounted in the composer (e.g. "Images" / "Videos")
-    if (mode === "image") {
+    // In continued conversations, Gemini keeps the active mode chip mounted inside the composer
+    if (mode === "image" || mode === "video") {
       const alreadyActive = await findFirstVisible(
         page,
-        ["button:has-text('Images')", "button[aria-label*='Remove Images' i]", "button[aria-label*='Deselect Images' i]", "button:has-text('图片')"],
-        400,
-      );
-      if (alreadyActive) {
-        await this.dismissOnboardingModal(page);
-        return;
-      }
-    }
-    if (mode === "video") {
-      const alreadyActive = await findFirstVisible(
-        page,
-        ["button[aria-label*='Deselect Videos' i]", "button[aria-label*='Remove Videos' i]", "button[aria-label*='Deselect Video' i]"],
+        buildComposerModeActiveSelectors(mode),
         400,
       );
       if (alreadyActive) {
@@ -902,18 +1388,29 @@ export class GeminiEngine {
     if (!chip) {
       const toolsBtn = await findFirstVisible(page, selectors.toolsMenuButton, 2000);
       if (toolsBtn) {
-        await toolsBtn.locator.click();
-        await sleep(550);
+        try {
+          await this.humanMoveAndClick(page, toolsBtn.locator, { timeout: 6000 });
+        } catch {
+          await this.dismissOnboardingModal(page);
+          await this.dismissOverlays(page);
+          await this.humanMoveAndClick(page, toolsBtn.locator, { timeout: 6000 }).catch(() => undefined);
+        }
+        await this.humanJitterSleep(450, 720);
         chip = await findFirstVisible(page, chipSelectors, 1500);
         if (!chip && selectors.moreToolsTrigger && selectors.moreToolsTrigger.length > 0) {
           const moreTools = await findFirstVisible(page, selectors.moreToolsTrigger, 1000);
           if (moreTools) {
+            const mBox = await moreTools.locator.boundingBox().catch(() => null);
+            if (mBox) {
+              const pt = buildNaturalClickPoint(mBox);
+              await page.mouse.move(pt.x, pt.y, { steps: 7 }).catch(() => undefined);
+            }
             await moreTools.locator.hover().catch(() => undefined);
-            await sleep(700);
+            await this.humanJitterSleep(550, 850);
             chip = await findFirstVisible(page, chipSelectors, 1500);
             if (!chip) {
-              await moreTools.locator.click().catch(() => undefined);
-              await sleep(600);
+              await this.humanMoveAndClick(page, moreTools.locator, { timeout: 5000 }).catch(() => undefined);
+              await this.humanJitterSleep(450, 720);
               chip = await findFirstVisible(page, chipSelectors, 1500);
             }
           }
@@ -943,8 +1440,14 @@ export class GeminiEngine {
       );
     }
 
-    await chip.locator.click();
-    await sleep(650);
+    try {
+      await this.humanMoveAndClick(page, chip.locator, { timeout: 6000 });
+    } catch {
+      await this.dismissOnboardingModal(page);
+      await this.dismissOverlays(page);
+      await this.humanMoveAndClick(page, chip.locator, { timeout: 6000 });
+    }
+    await this.humanJitterSleep(550, 820);
     // Dismiss one-time feature onboarding dialog (e.g. "Create videos With Gemini Omni -> Try it")
     await this.dismissOnboardingModal(page);
     // Ensure any lingering Upload & tools / More tools cdk-overlay-pane is closed before uploading files
@@ -1075,56 +1578,89 @@ export class GeminiEngine {
     // Path 1 (Preferred): Real UI Upload & tools -> Upload files fileChooser path (matches human click flow)
     const uploadBtn = await findFirstVisible(page, selectors.uploadMenuButton, 2500);
     if (uploadBtn) {
-      await uploadBtn.locator.click();
-      await sleep(400);
-
-      const uploadOption = await findFirstVisible(page, selectors.uploadFileOption, 2000);
-      if (uploadOption) {
-        const optDisabled =
-          (await uploadOption.locator.getAttribute("aria-disabled").catch(() => null)) === "true" ||
-          (await uploadOption.locator.isDisabled().catch(() => false));
-        if (optDisabled) {
-          await page.keyboard.press("Escape").catch(() => undefined);
-          const bannerText = (
-            await page
-              .locator("text=/until|Upgrade|Learn more|limit|上限|升级/i")
-              .first()
-              .innerText()
-              .catch(() => "")
-          ).trim();
-          throw new BridgeError(
-            "QUOTA_EXCEEDED",
-            `当前账号的上传入口已灰显禁用，可能已触达视频/媒体滚动限额${bannerText ? `（页面提示: ${bannerText.slice(0, 120)}）` : ""}。`,
-            { bannerText },
-          );
-        }
+      let menuOpened = false;
+      try {
+        await this.humanMoveAndClick(page, uploadBtn.locator, { timeout: 6000 });
+        menuOpened = true;
+      } catch (clickErr) {
+        appendLog(
+          this.paths,
+          "WARN",
+          `Task ${taskId}: Upload & tools click intercepted (${clickErr instanceof Error ? clickErr.message.slice(0, 100) : String(clickErr)}); clearing overlays and retrying`,
+        );
+        await this.dismissOnboardingModal(page);
+        await this.dismissOverlays(page);
         try {
-          const [fileChooser] = await Promise.all([
-            page.waitForEvent("filechooser", { timeout: 8000 }),
-            uploadOption.locator.click(),
-          ]);
-          await fileChooser.setFiles(resolvedFiles);
-          await this.waitForUploadSettled(page, expectedNames, selectors, settleTimeoutMs);
-          await this.dismissOverlays(page);
-          return;
+          await this.humanMoveAndClick(page, uploadBtn.locator, { timeout: 6000 });
+          menuOpened = true;
         } catch {
-          // Fall through to matched hidden file input only when fileChooser failed
+          menuOpened = false;
         }
       }
-      await this.dismissOverlays(page);
+
+      if (menuOpened) {
+        await sleep(400);
+        const uploadOption = await findFirstVisible(page, selectors.uploadFileOption, 2000);
+        if (uploadOption) {
+          const optDisabled =
+            (await uploadOption.locator.getAttribute("aria-disabled").catch(() => null)) === "true" ||
+            (await uploadOption.locator.isDisabled().catch(() => false)) ||
+            (await uploadOption.locator
+              .evaluate((el) => el.classList.contains("mat-mdc-menu-item-disabled") || el.classList.contains("disabled") || el.hasAttribute("disabled"))
+              .catch(() => false));
+          if (optDisabled) {
+            await page.keyboard.press("Escape").catch(() => undefined);
+            const bannerText = (
+              await page
+                .locator("text=/until|Upgrade|Learn more|limit|上限|升级/i")
+                .first()
+                .innerText()
+                .catch(() => "")
+            ).trim();
+            throw new BridgeError(
+              "QUOTA_EXCEEDED",
+              `当前账号的上传入口已灰显禁用，可能已触达视频/媒体滚动限额${bannerText ? `（页面提示: ${bannerText.slice(0, 120)}）` : ""}。`,
+              { bannerText },
+            );
+          }
+          try {
+            const [fileChooser] = await Promise.all([
+              page.waitForEvent("filechooser", { timeout: 8000 }),
+              this.humanMoveAndClick(page, uploadOption.locator, { timeout: 6000 }),
+            ]);
+            await fileChooser.setFiles(resolvedFiles);
+            const attached = await this.waitForUploadSettled(page, expectedNames, selectors, settleTimeoutMs);
+            await this.dismissOverlays(page);
+            if (attached) {
+              return;
+            }
+          } catch {
+            // Fall through to matched hidden file input only when fileChooser or preview verification failed
+          }
+        }
+        await this.dismissOverlays(page);
+      }
     }
 
     // Path 2 (Fallback): Select accept-compatible hidden input[type='file']
     const bestInput = await this.findBestFileInput(page, selectors, resolvedFiles);
     if (bestInput) {
-      await bestInput.setInputFiles(resolvedFiles);
+      await bestInput.setInputFiles(resolvedFiles).catch(() => undefined);
       const attached = await this.waitForUploadSettled(page, expectedNames, selectors, settleTimeoutMs);
       if (attached) {
         return;
       }
     }
 
+    const quotaHint = await this.detectQuotaWarning(page, selectors);
     const diag = await this.captureDiagnostics(page, taskId, "upload_not_attached");
+    if (quotaHint) {
+      throw new BridgeError(
+        "QUOTA_EXCEEDED",
+        `当前账号上传文件被拒（可能已触达媒体/视频配额上限）：${quotaHint.slice(0, 160)}`,
+        { quotaHint, ...diag },
+      );
+    }
     throw new BridgeError(
       "SELECTOR_FAILED",
       `尝试上传文件（${expectedNames.join(", ")}）但页面输入区未出现附件预览，请检查上传入口或文件类型限制。`,
@@ -1147,28 +1683,67 @@ export class GeminiEngine {
 
     const input = inputFound.locator;
     const hadRealConvId = hasRealConversationIdInUrl(page.url());
-    await input.click();
-    await sleep(150);
+    await this.humanMoveAndClick(page, input);
+    await this.humanJitterSleep(180, 340);
 
-    const tagName = await input.evaluate((el) => el.tagName.toLowerCase()).catch(() => "div");
-    if (tagName === "textarea" || tagName === "input") {
-      await input.fill(prompt);
-    } else {
-      // For Quill / contenteditable editors, insert text cleanly without pressing Enter prematurely
-      await page.keyboard.press("Control+A").catch(() => undefined);
-      await page.keyboard.press("Backspace").catch(() => undefined);
-      await input.evaluate((el, text) => {
-        el.focus();
-        // Use execCommand('insertText') first so Angular/Quill change listeners fire reliably
-        const ok = document.execCommand && document.execCommand("insertText", false, text);
-        if (!ok) {
-          el.textContent = text;
-          el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
+    await page.keyboard.press("Control+A").catch(() => undefined);
+    await page.keyboard.press("Backspace").catch(() => undefined);
+    await this.humanJitterSleep(70, 140);
+
+    const plan = computePromptInputPlan(prompt);
+    if (plan.strategy === "keystrokes") {
+      for (let i = 0; i < plan.lines.length; i++) {
+        if (i > 0) {
+          await page.keyboard.press("Shift+Enter").catch(() => undefined);
+          await this.humanJitterSleep(35, 85);
         }
-      }, prompt);
+        const line = plan.lines[i];
+        if (line.length > 0) {
+          const delay = 14 + Math.floor(Math.random() * 14);
+          await page.keyboard.type(line, { delay }).catch(() => undefined);
+        }
+      }
+    } else {
+      for (let i = 0; i < plan.chunks.length; i++) {
+        if (i > 0) {
+          await page.keyboard.press("Shift+Enter").catch(() => undefined);
+          await this.humanJitterSleep(45, 95);
+        }
+        const chunk = plan.chunks[i];
+        if (chunk.length > 0) {
+          await page.keyboard.insertText(chunk).catch(() => undefined);
+          await this.humanJitterSleep(45, 95);
+        }
+      }
     }
 
-    await sleep(350);
+    // Verify text landed cleanly; fallback safely only if keyboard injection left box empty
+    const landedTextLen = await input
+      .evaluate((el) => {
+        if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+          return el.value.trim().length;
+        }
+        return ((el as HTMLElement).innerText || el.textContent || "").trim().length;
+      })
+      .catch(() => 0);
+
+    if (landedTextLen === 0 && prompt.trim().length > 0) {
+      const tagName = await input.evaluate((el) => el.tagName.toLowerCase()).catch(() => "div");
+      if (tagName === "textarea" || tagName === "input") {
+        await input.fill(prompt);
+      } else {
+        await input.evaluate((el, text) => {
+          el.focus();
+          const ok = document.execCommand && document.execCommand("insertText", false, text);
+          if (!ok) {
+            el.textContent = text;
+            el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
+          }
+        }, prompt);
+      }
+    }
+
+    await this.humanJitterSleep(360, 680);
 
     const isSubmitted = async (): Promise<boolean> => {
       const stillHasPrompt = await input
@@ -1198,8 +1773,8 @@ export class GeminiEngine {
     let sent = false;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (sendBtn) {
-        await sendBtn.locator.click().catch(() => undefined);
-        await sleep(900);
+        await this.humanMoveAndClick(page, sendBtn.locator).catch(() => undefined);
+        await this.humanJitterSleep(850, 1150);
         if (await isSubmitted()) {
           sent = true;
           break;
@@ -1207,7 +1782,7 @@ export class GeminiEngine {
       }
       await input.focus().catch(() => undefined);
       await page.keyboard.press("Enter").catch(() => undefined);
-      await sleep(900);
+      await this.humanJitterSleep(850, 1150);
       if (await isSubmitted()) {
         sent = true;
         break;
@@ -1238,6 +1813,168 @@ export class GeminiEngine {
     return null;
   }
 
+  private async collectSidebarConversationIds(page: Page): Promise<string[]> {
+    return page
+      .evaluate(() => {
+        const links = Array.from(document.querySelectorAll("a[href*='/app/']"));
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const el of links) {
+          const href = el.getAttribute("href") || "";
+          const m = href.match(/\/app\/([a-zA-Z0-9_-]+)/);
+          if (m && m[1] && !seen.has(m[1])) {
+            seen.add(m[1]);
+            out.push(m[1]);
+          }
+        }
+        return out;
+      })
+      .catch(() => []);
+  }
+
+  private async probeStalledMediaInShadowTab(params: {
+    page: Page;
+    selectors: SelectorsConfig;
+    mode: InteractionMode;
+    previousCount: number;
+    isNewConversation: boolean;
+    knownConversationUrl?: string;
+    beforeSidebarIds?: ReadonlySet<string>;
+    prompt?: string;
+    taskId: string;
+  }): Promise<
+    | {
+        recovered: true;
+        probePage: Page;
+        latestResponse: Locator;
+        conversationId: string;
+        conversationUrl: string;
+      }
+    | {
+        recovered: false;
+        discoveredConversationId?: string;
+        discoveredConversationUrl?: string;
+      }
+  > {
+    const {
+      page,
+      selectors,
+      mode,
+      previousCount,
+      isNewConversation,
+      knownConversationUrl,
+      beforeSidebarIds,
+      prompt,
+      taskId,
+    } = params;
+
+    let candidateUrl = knownConversationUrl || "";
+    if (!candidateUrl && isNewConversation && beforeSidebarIds) {
+      const mainIds = await this.collectSidebarConversationIds(page);
+      const newId = findNewConversationIdFromSidebar(mainIds, beforeSidebarIds);
+      if (newId) {
+        candidateUrl = buildConversationUrl(selectors.appUrl, this.config.language, newId);
+      }
+    }
+
+    let probePage: Page | null = null;
+    try {
+      probePage = await page.context().newPage();
+      const candidateUrls: string[] = [];
+      if (candidateUrl) {
+        candidateUrls.push(candidateUrl);
+      } else if (isNewConversation) {
+        const homeUrl = buildConversationUrl(selectors.appUrl, this.config.language);
+        await probePage.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        await sleep(2000);
+        let freshIds = await this.collectSidebarConversationIds(probePage);
+        if (freshIds.length === 0) {
+          const menuBtn = await findFirstVisible(
+            probePage,
+            [
+              "button[aria-label*='Main menu' i]",
+              "button[aria-label*='Expand menu' i]",
+              "button[data-test-id='side-nav-menu-button']",
+            ],
+            1500,
+          );
+          if (menuBtn) {
+            await menuBtn.locator.click({ timeout: 2000 }).catch(() => undefined);
+            await sleep(1500);
+            freshIds = await this.collectSidebarConversationIds(probePage);
+          }
+        }
+        const beforeSet = beforeSidebarIds ?? new Set<string>();
+        for (const id of freshIds) {
+          if (id && !beforeSet.has(id)) {
+            candidateUrls.push(buildConversationUrl(selectors.appUrl, this.config.language, id));
+            if (candidateUrls.length >= 2) break;
+          }
+        }
+      }
+
+      if (candidateUrls.length === 0) {
+        await probePage.close().catch(() => undefined);
+        return { recovered: false };
+      }
+
+      for (const url of candidateUrls) {
+        await probePage.goto(url, { waitUntil: "domcontentloaded", timeout: 25_000 });
+        await sleep(2500);
+
+        if (isNewConversation && !knownConversationUrl && prompt) {
+          const bodyText = await probePage
+            .evaluate(() => (document.body ? document.body.innerText || "" : ""))
+            .catch(() => "");
+          if (!doesPageTextMatchPromptFingerprint(bodyText, prompt)) {
+            continue;
+          }
+        }
+
+        const resolvedUrl = hasRealConversationIdInUrl(probePage.url()) ? probePage.url() : url;
+        const resolvedId = extractConversationIdFromUrl(resolvedUrl);
+
+        const probeStop = await isAnyVisible(probePage, selectors.stopButton, 400);
+        const probeLatest = await this.getLatestResponseLocator(probePage, selectors);
+        const minCount = isNewConversation ? 0 : previousCount;
+        if (probeLatest && probeLatest.count > minCount) {
+          const ready = await this.checkMediaReadiness(probePage, probeLatest.locator, selectors, mode);
+          const probeText = (await probeLatest.locator.innerText().catch(() => "")).trim();
+          const explicitErr = isExplicitMediaErrorOrRefusalText(probeText);
+          if (ready && (!probeStop || explicitErr)) {
+            appendLog(
+              this.paths,
+              "INFO",
+              `Task ${taskId}: recovered stalled ${mode} response via shadow tab probe (conv=${resolvedId})`,
+            );
+            return {
+              recovered: true,
+              probePage,
+              latestResponse: probeLatest.locator,
+              conversationId: resolvedId,
+              conversationUrl: resolvedUrl,
+            };
+          }
+        }
+
+        await probePage.close().catch(() => undefined);
+        return {
+          recovered: false,
+          discoveredConversationId: resolvedId || undefined,
+          discoveredConversationUrl: resolvedUrl || undefined,
+        };
+      }
+
+      await probePage.close().catch(() => undefined);
+      return { recovered: false };
+    } catch {
+      if (probePage && !probePage.isClosed()) {
+        await probePage.close().catch(() => undefined);
+      }
+      return { recovered: false };
+    }
+  }
+
   private async waitForResponseComplete(
     page: Page,
     selectors: SelectorsConfig,
@@ -1249,12 +1986,17 @@ export class GeminiEngine {
     isNewConversation = false,
     idleTimeoutMs?: number,
     onProgress?: (progress: TaskProgress) => void,
-  ): Promise<{ latestResponse: Locator | null; quotaWarning?: string }> {
+    probeContext?: { beforeSidebarIds?: ReadonlySet<string>; prompt?: string },
+  ): Promise<{
+    latestResponse: Locator | null;
+    quotaWarning?: string;
+    activePage?: Page;
+    closeActivePageOnDone?: boolean;
+    recoveredConversationId?: string;
+    recoveredConversationUrl?: string;
+  }> {
     const startTs = Date.now();
-    const effectiveIdleTimeoutMs = Math.min(
-      timeoutMs,
-      Math.max(45_000, idleTimeoutMs ?? (mode === "task" || mode === "deep_research" ? 180_000 : 150_000)),
-    );
+    const effectiveIdleTimeoutMs = computeDefaultIdleTimeoutMs(mode, timeoutMs, idleTimeoutMs);
     let sawGenerating = false;
     let stableTicks = 0;
     let lastTextLen = -1;
@@ -1262,6 +2004,7 @@ export class GeminiEngine {
     let lastActivitySig = "";
     let lastProgressAt = startTs;
     let lastProgressEmitAt = 0;
+    let lastShadowProbeAt = 0;
     let lastReportedPhase: TaskProgress["phase"] | "" = "";
     let reportedConversationId = hasRealConversationIdInUrl(page.url())
       ? extractConversationIdFromUrl(page.url())
@@ -1305,6 +2048,15 @@ export class GeminiEngine {
         await this.checkAuthAndChallenges(page, accountId, selectors);
       }
 
+      const toast = await this.detectQuotaWarning(page, selectors);
+      if (toast) {
+        quotaWarning = toast;
+      }
+
+      const stopVisible = await isAnyVisible(page, selectors.stopButton, 300);
+      const latest = await this.getLatestResponseLocator(page, selectors);
+      const hasNewResponse = latest !== null && latest.count > previousCount;
+
       if (hasRealConversationIdInUrl(currentUrl)) {
         const cid = extractConversationIdFromUrl(currentUrl);
         if (cid && cid !== reportedConversationId) {
@@ -1315,16 +2067,24 @@ export class GeminiEngine {
         } else if (reportedConversationId && currentUrl !== reportedConversationUrl) {
           reportedConversationUrl = currentUrl;
         }
+      } else if (!reportedConversationId && isNewConversation && (hasNewResponse || stopVisible)) {
+        const sidebarHref = await page
+          .evaluate(() => {
+            const active = document.querySelector(
+              "a[aria-current='page'][href*='/app/'], a.selected[href*='/app/'], .selected a[href*='/app/'], a[href*='/app/'][aria-selected='true']",
+            );
+            return active ? active.getAttribute("href") || "" : "";
+          })
+          .catch(() => "");
+        if (sidebarHref && /\/app\/([a-zA-Z0-9_-]+)/.test(sidebarHref)) {
+          const absUrl = sidebarHref.startsWith("http")
+            ? sidebarHref
+            : `https://gemini.google.com${sidebarHref.startsWith("/") ? "" : "/"}${sidebarHref}`;
+          reportedConversationId = extractConversationIdFromUrl(absUrl);
+          reportedConversationUrl = absUrl;
+          emitProgress(sawGenerating ? "thinking" : "submitting", Math.max(0, lastObservedLen), undefined, true);
+        }
       }
-
-      const toast = await this.detectQuotaWarning(page, selectors);
-      if (toast) {
-        quotaWarning = toast;
-      }
-
-      const stopVisible = await isAnyVisible(page, selectors.stopButton, 300);
-      const latest = await this.getLatestResponseLocator(page, selectors);
-      const hasNewResponse = latest !== null && latest.count > previousCount;
 
       // Guard for Gemini Web 4 Neon Chat+Attachment backend hang:
       // If Chat mode with a brand-new conversation stays in <pending-response> with 0 response containers
@@ -1388,15 +2148,76 @@ export class GeminiEngine {
 
       if (stopVisible) {
         sawGenerating = true;
-        stableTicks = 0;
         const looksTransitional =
           liveTextLen < 160 &&
           /^(thinking it through|working on it|planning|creating plan|正在思考|正在规划)/i.test(rawText);
+        if ((mode === "video" || mode === "image") && hasNewResponse && latest && liveTextLen > 20) {
+          const hasCopyBtn =
+            (await this.findResponseCopyButton(latest.locator, selectors, 250)) !== null;
+          if (hasCopyBtn && isExplicitMediaErrorOrRefusalText(rawText)) {
+            if (liveTextLen === lastTextLen) {
+              stableTicks += 1;
+            } else {
+              stableTicks = 0;
+              lastTextLen = liveTextLen;
+            }
+            if (stableTicks >= 3) {
+              emitProgress("downloading", liveTextLen, thinkingSteps || undefined, true);
+              return { latestResponse: latest.locator, quotaWarning };
+            }
+          } else {
+            stableTicks = 0;
+          }
+        } else {
+          stableTicks = 0;
+        }
         emitProgress(
           liveTextLen > 0 && !looksTransitional ? "streaming" : "thinking",
           liveTextLen,
           thinkingSteps || undefined,
         );
+
+        if (
+          shouldRunShadowProbe({
+            mode,
+            elapsedMs: now - startTs,
+            lastProbeAt: lastShadowProbeAt,
+            nowMs: now,
+            liveTextLen,
+            isWaitingPlaceholder: isVideoWaitingForMediaText(rawText),
+          })
+        ) {
+          lastShadowProbeAt = now;
+          const probe = await this.probeStalledMediaInShadowTab({
+            page,
+            selectors,
+            mode,
+            previousCount,
+            isNewConversation,
+            knownConversationUrl: reportedConversationUrl || undefined,
+            beforeSidebarIds: probeContext?.beforeSidebarIds,
+            prompt: probeContext?.prompt,
+            taskId,
+          });
+          if (probe.recovered) {
+            reportedConversationId = probe.conversationId || reportedConversationId;
+            reportedConversationUrl = probe.conversationUrl || reportedConversationUrl;
+            emitProgress("downloading", liveTextLen, thinkingSteps || undefined, true);
+            return {
+              latestResponse: probe.latestResponse,
+              quotaWarning,
+              activePage: probe.probePage,
+              closeActivePageOnDone: true,
+              recoveredConversationId: probe.conversationId,
+              recoveredConversationUrl: probe.conversationUrl,
+            };
+          }
+          if (probe.discoveredConversationId && !reportedConversationId) {
+            reportedConversationId = probe.discoveredConversationId;
+            reportedConversationUrl = probe.discoveredConversationUrl || reportedConversationUrl;
+            emitProgress("thinking", Math.max(0, lastObservedLen), thinkingSteps || undefined, true);
+          }
+        }
 
         const liveness = evaluateLivenessTimeout({
           elapsedMs: now - startTs,
@@ -1501,7 +2322,80 @@ export class GeminiEngine {
         break;
       }
 
+      if (
+        shouldRunShadowProbe({
+          mode,
+          elapsedMs: now - startTs,
+          lastProbeAt: lastShadowProbeAt,
+          nowMs: now,
+          liveTextLen,
+          isWaitingPlaceholder: isVideoWaitingForMediaText(rawText),
+        })
+      ) {
+        lastShadowProbeAt = now;
+        const probe = await this.probeStalledMediaInShadowTab({
+          page,
+          selectors,
+          mode,
+          previousCount,
+          isNewConversation,
+          knownConversationUrl: reportedConversationUrl || undefined,
+          beforeSidebarIds: probeContext?.beforeSidebarIds,
+          prompt: probeContext?.prompt,
+          taskId,
+        });
+        if (probe.recovered) {
+          reportedConversationId = probe.conversationId || reportedConversationId;
+          reportedConversationUrl = probe.conversationUrl || reportedConversationUrl;
+          emitProgress("downloading", liveTextLen, thinkingSteps || undefined, true);
+          return {
+            latestResponse: probe.latestResponse,
+            quotaWarning,
+            activePage: probe.probePage,
+            closeActivePageOnDone: true,
+            recoveredConversationId: probe.conversationId,
+            recoveredConversationUrl: probe.conversationUrl,
+          };
+        }
+        if (probe.discoveredConversationId && !reportedConversationId) {
+          reportedConversationId = probe.discoveredConversationId;
+          reportedConversationUrl = probe.discoveredConversationUrl || reportedConversationUrl;
+          emitProgress("thinking", Math.max(0, lastObservedLen), thinkingSteps || undefined, true);
+        }
+      }
+
       await sleep(1000);
+    }
+
+    if ((mode === "video" || mode === "image") && Date.now() - lastShadowProbeAt > 5000) {
+      const finalProbe = await this.probeStalledMediaInShadowTab({
+        page,
+        selectors,
+        mode,
+        previousCount,
+        isNewConversation,
+        knownConversationUrl: reportedConversationUrl || undefined,
+        beforeSidebarIds: probeContext?.beforeSidebarIds,
+        prompt: probeContext?.prompt,
+        taskId,
+      });
+      if (finalProbe.recovered) {
+        reportedConversationId = finalProbe.conversationId || reportedConversationId;
+        reportedConversationUrl = finalProbe.conversationUrl || reportedConversationUrl;
+        emitProgress("downloading", Math.max(0, lastObservedLen), undefined, true);
+        return {
+          latestResponse: finalProbe.latestResponse,
+          quotaWarning,
+          activePage: finalProbe.probePage,
+          closeActivePageOnDone: true,
+          recoveredConversationId: finalProbe.conversationId,
+          recoveredConversationUrl: finalProbe.conversationUrl,
+        };
+      }
+      if (finalProbe.discoveredConversationId && !reportedConversationId) {
+        reportedConversationId = finalProbe.discoveredConversationId;
+        reportedConversationUrl = finalProbe.discoveredConversationUrl || reportedConversationUrl;
+      }
     }
 
     const latest = await this.getLatestResponseLocator(page, selectors);
@@ -1604,22 +2498,151 @@ export class GeminiEngine {
       if (dlBtn) return true;
 
       const text = (await latestResponse.innerText().catch(() => "")).trim();
-      const isRefusalOrError =
-        /i'm sorry|sorry,|unusually high traffic|full capacity|try again later|can't generate|cannot generate|unable to|reached your.*limit|usage limit|daily limit|violates|policy|抱歉|无法生成|上限|繁忙|稍后再试/i.test(
-          text,
-        );
       const hasCopy = (await findFirstVisible(latestResponse, selectors.copyResponseButton, 250)) !== null;
-      if (isRefusalOrError && (hasCopy || text.length > 25)) return true;
+      if (isExplicitMediaErrorOrRefusalText(text) && (hasCopy || text.length > 20)) return true;
 
       const inProgress =
         /generating your video|creating your video|rendering your video|processing your video|just a moment|may take a few|takes a few|working on your video|正在生成视频|视频生成中|请稍候/i.test(
           text,
         );
       if (inProgress) return false;
-      return hasCopy && text.length > 40;
+      return hasCopy && text.length > 80 && !isVideoWaitingForMediaText(text);
     }
 
     return true;
+  }
+
+  /**
+   * Click Gemini's built-in Redo / refresh button on the latest model-response.
+   * If clicking Redo opens a dropdown menu (e.g. "Try again" + "Personalize"),
+   * strictly select "Try again" / "重试" and NEVER click "Personalize".
+   */
+  private async triggerInPageRedo(
+    page: Page,
+    selectors: SelectorsConfig,
+    previousErrorText: string,
+    taskId: string,
+  ): Promise<{ triggered: boolean; previousCountForRedo: number; reason?: string }> {
+    const modelResponses = page.locator("model-response");
+    const modelCount = await modelResponses.count().catch(() => 0);
+    const latestRes = await this.getLatestResponseLocator(page, selectors);
+    const currentCount = modelCount > 0 ? modelCount : latestRes?.count ?? 1;
+    const scope = modelCount > 0 ? modelResponses.nth(modelCount - 1) : latestRes?.locator ?? page.locator("body");
+
+    const redoSelectors =
+      selectors.redoResponseButton && selectors.redoResponseButton.length > 0
+        ? selectors.redoResponseButton
+        : [
+            "button[aria-label='Redo']",
+            "button[aria-label='Try again']",
+            "button[aria-label='Regenerate']",
+            "button[aria-label*='Redo' i]",
+            "button[aria-label*='Try again' i]",
+            "button[aria-label*='重新生成']",
+            "button[aria-label*='重试']",
+            "button:has(mat-icon[fonticon='refresh'])",
+            "button:has([data-mat-icon-name='refresh'])",
+          ];
+
+    let targetBtn: Locator | null = null;
+    for (const sel of redoSelectors) {
+      const candidates = scope.locator(sel);
+      const count = await candidates.count().catch(() => 0);
+      for (let i = count - 1; i >= 0; i--) {
+        const loc = candidates.nth(i);
+        const visible = await loc.isVisible().catch(() => false);
+        if (!visible) continue;
+        const desc = await loc
+          .evaluate((el) => {
+            const icon = el.querySelector("mat-icon, .google-symbols, .material-icons");
+            return {
+              ariaLabel: el.getAttribute("aria-label") || el.getAttribute("mattooltip") || "",
+              iconName:
+                icon?.getAttribute("fonticon") ||
+                icon?.getAttribute("data-mat-icon-name") ||
+                (icon?.textContent || "").trim(),
+            };
+          })
+          .catch(() => ({ ariaLabel: "", iconName: "" }));
+        if (isSafeRedoButtonDescriptor(desc)) {
+          targetBtn = loc;
+          break;
+        }
+      }
+      if (targetBtn) break;
+    }
+
+    if (!targetBtn) {
+      return { triggered: false, previousCountForRedo: Math.max(0, currentCount - 1), reason: "redo_button_not_found" };
+    }
+
+    await targetBtn.scrollIntoViewIfNeeded().catch(() => undefined);
+    await sleep(200);
+    try {
+      await this.humanMoveAndClick(page, targetBtn, { timeout: 5000 });
+    } catch {
+      await this.dismissOverlays(page);
+      await this.humanMoveAndClick(page, targetBtn, { timeout: 5000 }).catch(() => undefined);
+    }
+
+    await this.humanJitterSleep(650, 900);
+
+    // Check if clicking Redo opened a dropdown menu (e.g. Try again + Personalize)
+    const menuItems = page.locator(
+      ".cdk-overlay-pane [role='menuitem'], .cdk-overlay-pane button.mat-mdc-menu-item",
+    );
+    const menuCount = await menuItems.count().catch(() => 0);
+    if (menuCount > 0) {
+      const visibleItems: Array<{ locator: Locator; label: string }> = [];
+      for (let i = 0; i < menuCount; i++) {
+        const item = menuItems.nth(i);
+        if (!(await item.isVisible().catch(() => false))) continue;
+        const label = ((await item.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+        visibleItems.push({ locator: item, label });
+      }
+      if (visibleItems.length > 0) {
+        const pickIdx = pickRedoMenuItemIndex(visibleItems.map((x) => x.label));
+        if (pickIdx < 0) {
+          appendLog(
+            this.paths,
+            "WARN",
+            `Task ${taskId}: Redo menu opened without safe Try again item (items=${JSON.stringify(
+              visibleItems.map((x) => x.label),
+            )}); pressing Escape to avoid clicking Personalize`,
+          );
+          await page.keyboard.press("Escape").catch(() => undefined);
+          return {
+            triggered: false,
+            previousCountForRedo: Math.max(0, currentCount - 1),
+            reason: "no_safe_try_again_menuitem",
+          };
+        }
+        await this.humanMoveAndClick(page, visibleItems[pickIdx].locator, { timeout: 5000 }).catch(() => undefined);
+      }
+    }
+
+    // Wait up to 10s to confirm regeneration actually started (Stop visible or old error text cleared/changed)
+    const normPrev = previousErrorText.replace(/\s+/g, " ").trim();
+    const confirmDeadline = Date.now() + 10_000;
+    while (Date.now() < confirmDeadline) {
+      if (await isAnyVisible(page, selectors.stopButton, 300)) {
+        return { triggered: true, previousCountForRedo: Math.max(0, currentCount - 1) };
+      }
+      const curLatest = await this.getLatestResponseLocator(page, selectors);
+      const curText = curLatest
+        ? ((await curLatest.locator.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim()
+        : "";
+      if (!curText || (normPrev && curText !== normPrev)) {
+        return { triggered: true, previousCountForRedo: Math.max(0, currentCount - 1) };
+      }
+      await sleep(500);
+    }
+
+    return {
+      triggered: false,
+      previousCountForRedo: Math.max(0, currentCount - 1),
+      reason: "redo_did_not_start_generation",
+    };
   }
 
   /**
@@ -1678,45 +2701,48 @@ export class GeminiEngine {
     page: Page,
     latestResponse: Locator | null,
     selectors: SelectorsConfig,
+    options?: { skipClipboardHook?: boolean },
   ): Promise<{ text: string; source: "clipboard_hook" | "dom_fallback" }> {
     if (latestResponse) {
-      const copyFound = await this.findResponseCopyButton(latestResponse, selectors, 2500);
-      if (copyFound) {
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          try {
-            await copyFound.locator.scrollIntoViewIfNeeded().catch(() => undefined);
-            await page.evaluate(() => {
-              const w = window as unknown as Record<string, unknown>;
-              w.__GEMINI_BRIDGE_CLIPBOARD__ = null;
-              w.__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = true;
-            });
-            await copyFound.locator.click();
-            let captured: string | null = null;
-            const pollDeadline = Date.now() + 1500;
-            while (Date.now() < pollDeadline) {
-              await sleep(120);
-              captured = await page.evaluate(() => {
+      if (!options?.skipClipboardHook) {
+        const copyFound = await this.findResponseCopyButton(latestResponse, selectors, 2500);
+        if (copyFound) {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              await copyFound.locator.scrollIntoViewIfNeeded().catch(() => undefined);
+              await page.evaluate(() => {
                 const w = window as unknown as Record<string, unknown>;
-                return typeof w.__GEMINI_BRIDGE_CLIPBOARD__ === "string" ? w.__GEMINI_BRIDGE_CLIPBOARD__ : null;
+                w.__GEMINI_BRIDGE_CLIPBOARD__ = null;
+                w.__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = true;
               });
-              if (captured && captured.trim()) break;
+              await this.humanMoveAndClick(page, copyFound.locator);
+              let captured: string | null = null;
+              const pollDeadline = Date.now() + 1500;
+              while (Date.now() < pollDeadline) {
+                await sleep(120);
+                captured = await page.evaluate(() => {
+                  const w = window as unknown as Record<string, unknown>;
+                  return typeof w.__GEMINI_BRIDGE_CLIPBOARD__ === "string" ? w.__GEMINI_BRIDGE_CLIPBOARD__ : null;
+                });
+                if (captured && captured.trim()) break;
+              }
+              await page
+                .evaluate(() => {
+                  (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
+                })
+                .catch(() => undefined);
+              if (captured && captured.trim()) {
+                return { text: captured.trim(), source: "clipboard_hook" };
+              }
+            } catch {
+              await page
+                .evaluate(() => {
+                  (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
+                })
+                .catch(() => undefined);
             }
-            await page
-              .evaluate(() => {
-                (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
-              })
-              .catch(() => undefined);
-            if (captured && captured.trim()) {
-              return { text: captured.trim(), source: "clipboard_hook" };
-            }
-          } catch {
-            await page
-              .evaluate(() => {
-                (window as unknown as Record<string, unknown>).__GEMINI_BRIDGE_INTERCEPT_ACTIVE__ = false;
-              })
-              .catch(() => undefined);
+            await sleep(250);
           }
-          await sleep(250);
         }
       }
 
@@ -1784,12 +2810,28 @@ export class GeminiEngine {
       };
     };
 
-    // Scroll video into view and hover first so hover-only Download buttons become visible even on later turns
+    // Scroll video/card into view and hover with backoff so lazy hover-only Download buttons become visible
     const firstVid = latestResponse.locator("video").first();
-    if ((await firstVid.count().catch(() => 0)) > 0) {
-      await firstVid.scrollIntoViewIfNeeded().catch(() => undefined);
-      await firstVid.hover().catch(() => undefined);
-      await sleep(650);
+    const vidCard = latestResponse.locator("generated-video, .generated-video, [data-test-id*='video' i]").first();
+    for (let hoverAttempt = 0; hoverAttempt < 3; hoverAttempt++) {
+      const hasVid = (await firstVid.count().catch(() => 0)) > 0;
+      const hasCard = (await vidCard.count().catch(() => 0)) > 0;
+      if (!hasVid && !hasCard) break;
+      if (hasCard) {
+        await vidCard.scrollIntoViewIfNeeded().catch(() => undefined);
+        await vidCard.hover().catch(() => undefined);
+      }
+      if (hasVid) {
+        await firstVid.scrollIntoViewIfNeeded().catch(() => undefined);
+        await firstVid.hover().catch(() => undefined);
+      }
+      await sleep(hoverAttempt === 0 ? 550 : 900);
+      const visibleDl = await latestResponse
+        .locator("button[aria-label*='Download' i], button[aria-label*='下载'], a[download]")
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (visibleDl) break;
     }
 
     // Priority 1: Use Gemini's official Download button (captures full-size uncompressed image/video/Task artifacts)
@@ -1830,7 +2872,7 @@ export class GeminiEngine {
         try {
           const [download] = await Promise.all([
             page.waitForEvent("download", { timeout: 30000 }),
-            btn.click(),
+            this.humanMoveAndClick(page, btn),
           ]);
           const fallbackName = `media-${String(dlIdx).padStart(2, "0")}.png`;
           const rawSuggested = download.suggestedFilename() || fallbackName;
@@ -2166,7 +3208,9 @@ export class GeminiEngine {
   async ask(options: AskOptions): Promise<AskResult> {
     this.guard.assertCircuitClosed();
     const mode: InteractionMode = options.mode ?? "chat";
-    const allowParallel = Boolean(options.allowParallel) && !options.conversationId;
+    const allowParallel = isHeavyMediaMode(mode)
+      ? false
+      : Boolean(options.allowParallel) && !options.conversationId;
     const triedAccounts = new Set<string>();
     const failoverHistory: Array<{ fromAccount: string; toAccount: string; reason: string }> = [];
 
@@ -2211,13 +3255,15 @@ export class GeminiEngine {
 
     const candidates = [...route.candidates];
 
+    let transientFailovers = 0;
     for (let idx = 0; idx < candidates.length; idx++) {
       const accountId = candidates[idx];
       triedAccounts.add(accountId);
       try {
-        const res = await this.guard.acquireExecution({ allowParallel, accountId }, () =>
+        const res = await this.guard.acquireExecution({ allowParallel, accountId, mode }, () =>
           this.askOnSingleAccount(accountId, options),
         );
+        this.guard.recordGenerationSuccess();
         if (failoverHistory.length > 0) {
           res.failoverHistory = failoverHistory;
         }
@@ -2266,6 +3312,49 @@ export class GeminiEngine {
             mode,
             cooldownUntil: cd.until,
           });
+        }
+        if (
+          err instanceof BridgeError &&
+          err.code === "GENERATION_FAILED" &&
+          err.details?.retryable === true
+        ) {
+          const softFail = this.guard.recordGenerationFailure(err.message);
+          if (softFail.tripped) {
+            const convHint = err.details?.conversationUrl
+              ? `；可在桌面浏览器窗口中打开 ${String(err.details.conversationUrl)} 人工确认或点击重试后再收割结果`
+              : "";
+            throw new BridgeError(
+              "CIRCUIT_BREAKER_OPEN",
+              `连续 ${softFail.count} 次出现可重试生成失败，已自动暂停调度至 ${softFail.untilIso ?? "稍后"} 以避免触发同 IP 软限流${convHint}。最后错误：${err.message}`,
+              {
+                ...(err.details ?? {}),
+                accountId,
+                mode,
+                until: softFail.untilIso,
+                consecutiveGenerationFailures: softFail.count,
+                failoverHistory,
+              },
+            );
+          }
+          if (!route.lockedReason && transientFailovers < 1 && candidates[idx + 1]) {
+            const nextAccount = candidates[idx + 1];
+            const backoffMs = Math.max(0, this.config.generationFailureBackoffMs ?? 15000);
+            transientFailovers += 1;
+            failoverHistory.push({
+              fromAccount: accountId,
+              toAccount: nextAccount,
+              reason: err.message,
+            });
+            appendLog(
+              this.paths,
+              "WARN",
+              `Generation failed on account=${accountId} mode=${mode} (${String(err.details?.failureKind ?? "transient")}); backing off ${backoffMs}ms before failing over once to ${nextAccount}`,
+            );
+            if (backoffMs > 0) {
+              await sleep(backoffMs);
+            }
+            continue;
+          }
         }
         throw err;
       }
@@ -2321,8 +3410,10 @@ export class GeminiEngine {
         }
       }
 
-      await this.ensurePageLoaded(session, selectors, targetUrl, !options.conversationId);
-      const page = session.page;
+      try {
+        await this.ensurePageLoaded(session, selectors, targetUrl, false);
+        const page = session.page;
+        await this.humanJitterSleep(450, 900);
 
       let activeModel: string | undefined;
       let activeThinkingLevel: ThinkingLevel | undefined;
@@ -2370,9 +3461,31 @@ export class GeminiEngine {
           }
         }
       } else {
-        const picker = await findFirstVisible(page, selectors.modelPickerButton, 1000);
+        const picker = await findFirstVisible(page, selectors.modelPickerButton, 8000);
         if (picker) {
           activeModel = (await picker.locator.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+        }
+        const autoSwitch = resolveEffectiveModelForMode({
+          mode,
+          requestedModel: options.model,
+          currentVisibleModel: activeModel,
+          isContinuedConversation: Boolean(options.conversationId),
+        });
+        if (autoSwitch.modelToSelect) {
+          try {
+            activeModel = await this.selectModelOnPage(page, selectors, autoSwitch.modelToSelect, taskId);
+            appendLog(
+              this.paths,
+              "INFO",
+              `Task ${taskId}: account='${accountId}' sticky model='${autoSwitch.autoSwitchedFrom}' auto-switched to '${activeModel}' for mode=${mode}`,
+            );
+          } catch {
+            try {
+              activeModel = await this.selectModelOnPage(page, selectors, "Auto", taskId);
+            } catch {
+              // Keep current model if neither Everyday help nor Auto could be selected
+            }
+          }
         }
       }
 
@@ -2390,6 +3503,10 @@ export class GeminiEngine {
 
       const before = await this.getLatestResponseLocator(page, selectors);
       const previousCount = before?.count ?? 0;
+      const beforeSidebarIds =
+        !options.conversationId && (mode === "video" || mode === "image")
+          ? new Set(await this.collectSidebarConversationIds(page))
+          : undefined;
 
       await this.inputAndSendPrompt(page, selectors, options.prompt, taskId, previousCount);
 
@@ -2401,44 +3518,139 @@ export class GeminiEngine {
             ? this.config.mediaWaitTimeoutMs
             : this.config.responseTimeoutMs);
 
-      const { latestResponse, quotaWarning } = await this.waitForResponseComplete(
-        page,
-        selectors,
-        previousCount,
-        mode,
-        effectiveTimeout,
-        session.accountId,
-        taskId,
-        !options.conversationId,
-        options.idleTimeoutMs,
-        options.onProgress,
-      );
+      let text = "";
+      let source: "clipboard_hook" | "dom_fallback" = "dom_fallback";
+      let canvasText: string | undefined;
+      let media: MediaAsset[] = [];
+      let finalUrl = "";
+      let conversationId = "";
+      let quotaWarning: string | undefined;
+      let mediaOutcome: ReturnType<typeof classifyMediaOutcome> = {
+        kind: "ok",
+        retryable: false,
+        shouldCooldown: false,
+      };
 
-      const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors);
-      const canvasText =
-        mode === "canvas" || mode === "task"
-          ? await this.extractCanvasContent(page, selectors)
-          : undefined;
-      const media = await this.downloadMediaAssets(page, latestResponse, selectors, taskId);
+      let waitPreviousCount = previousCount;
+      let waitIsNewConversation = !options.conversationId;
+      let waitBeforeSidebarIds: ReadonlySet<string> | undefined = beforeSidebarIds;
 
-      // Detect hard quota refusal (no media produced in image/video, or explicit quota refusal text)
-      const looksLikeQuotaRefusal =
-        /reached your.*limit|usage limit|daily limit|image generation limit|video generation limit|已达上限|额度已用完|达到.*上限/i.test(
-          `${quotaWarning ?? ""} ${text}`,
+      for (let inPageRedoAttempt = 0; ; inPageRedoAttempt++) {
+        const waitResult = await this.waitForResponseComplete(
+          page,
+          selectors,
+          waitPreviousCount,
+          mode,
+          effectiveTimeout,
+          session.accountId,
+          taskId,
+          waitIsNewConversation,
+          options.idleTimeoutMs,
+          options.onProgress,
+          { beforeSidebarIds: waitBeforeSidebarIds, prompt: options.prompt },
         );
-      if (
-        looksLikeQuotaRefusal &&
-        ((mode === "image" || mode === "video") ? media.length === 0 : text.length < 400)
-      ) {
-        throw new BridgeError(
-          "QUOTA_EXCEEDED",
-          `账号 '${session.accountId}' 的 '${mode}' 能力已触发限额: ${(quotaWarning || text).slice(0, 200)}`,
-          { accountId: session.accountId, mode, quotaWarning, responseSnippet: text.slice(0, 200) },
-        );
+        const { latestResponse } = waitResult;
+        quotaWarning = waitResult.quotaWarning;
+        const extractPage = waitResult.activePage ?? page;
+
+        try {
+          const extracted = await this.extractMarkdownText(extractPage, latestResponse, selectors, {
+            skipClipboardHook: shouldSkipClipboardExtractForMode(mode),
+          });
+          text = extracted.text;
+          source = extracted.source;
+          canvasText =
+            mode === "canvas" || mode === "task"
+              ? await this.extractCanvasContent(extractPage, selectors)
+              : undefined;
+          media = await this.downloadMediaAssets(extractPage, latestResponse, selectors, taskId);
+          if (mode === "video" && media.length === 0 && isVideoWaitingForMediaText(text)) {
+            await sleep(2000);
+            media = await this.downloadMediaAssets(extractPage, latestResponse, selectors, taskId);
+          }
+          finalUrl = waitResult.recoveredConversationUrl || extractPage.url();
+        } finally {
+          if (waitResult.closeActivePageOnDone && waitResult.activePage && !waitResult.activePage.isClosed()) {
+            await waitResult.activePage.close().catch(() => undefined);
+            if (finalUrl && hasRealConversationIdInUrl(finalUrl)) {
+              await page.goto(finalUrl, { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => undefined);
+            }
+          }
+        }
+
+        conversationId =
+          waitResult.recoveredConversationId || extractConversationIdFromUrl(finalUrl);
+
+        mediaOutcome = classifyMediaOutcome({
+          mode,
+          text,
+          mediaCount: media.length,
+          quotaWarning,
+        });
+
+        if (
+          shouldAttemptInPageRedo({
+            mode,
+            failureKind: mediaOutcome.kind,
+            text,
+            attemptIndex: inPageRedoAttempt,
+          })
+        ) {
+          const waitBeforeRedoMs = mode === "chat" ? 3000 : 5000;
+          appendLog(
+            this.paths,
+            "WARN",
+            `Task ${taskId}: ${mode} hit soft failure (${mediaOutcome.kind}) on account=${session.accountId} (${finalUrl}); waiting ${waitBeforeRedoMs}ms then clicking in-page Redo once`,
+          );
+          await sleep(waitBeforeRedoMs);
+          if (finalUrl && hasRealConversationIdInUrl(finalUrl) && page.url() !== finalUrl) {
+            await page.goto(finalUrl, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => undefined);
+            await sleep(2000);
+          }
+          const redo = await this.triggerInPageRedo(page, selectors, text, taskId);
+          if (redo.triggered) {
+            appendLog(
+              this.paths,
+              "INFO",
+              `Task ${taskId}: in-page Redo started regeneration on account=${session.accountId} (${finalUrl})`,
+            );
+            waitPreviousCount = redo.previousCountForRedo;
+            waitIsNewConversation = false;
+            waitBeforeSidebarIds = undefined;
+            continue;
+          }
+          appendLog(
+            this.paths,
+            "WARN",
+            `Task ${taskId}: in-page Redo did not trigger (${redo.reason || "unknown"}); proceeding to normal error handling`,
+          );
+        }
+        break;
       }
 
-      const finalUrl = page.url();
-      const conversationId = extractConversationIdFromUrl(finalUrl);
+      if (mediaOutcome.kind === "quota_exceeded") {
+        throw new BridgeError(
+          "QUOTA_EXCEEDED",
+          `账号 '${session.accountId}' 的 '${mode}' 能力已触发限额或高峰满载: ${mediaOutcome.reason || text.slice(0, 200)}`,
+          { accountId: session.accountId, mode, quotaWarning, responseSnippet: text.slice(0, 200), conversationUrl: finalUrl },
+        );
+      }
+      if (mediaOutcome.kind !== "ok") {
+        throw new BridgeError(
+          "GENERATION_FAILED",
+          `账号 '${session.accountId}' 在 ${mode} 模式未产出有效媒体文件（${mediaOutcome.kind}）：${mediaOutcome.reason || text.slice(0, 200)}`,
+          {
+            accountId: session.accountId,
+            mode,
+            modelActive: activeModel,
+            failureKind: mediaOutcome.kind,
+            retryable: mediaOutcome.retryable,
+            conversationId,
+            conversationUrl: finalUrl,
+            responseSnippet: text.slice(0, 240),
+          },
+        );
+      }
 
       await this.store.mutate((draft) => {
         const now = new Date().toISOString();
@@ -2464,6 +3676,12 @@ export class GeminiEngine {
         `ask done account=${session.accountId} mode=${mode} conv=${conversationId} chars=${text.length} media=${media.length}`,
       );
 
+      const prevWarm = this.sessionWarmState.get(session.accountId)?.warmTurns ?? 0;
+      this.sessionWarmState.set(session.accountId, {
+        warmTurns: prevWarm + 1,
+        lastRunFailed: false,
+      });
+
       return {
         accountId: session.accountId,
         conversationId,
@@ -2479,6 +3697,10 @@ export class GeminiEngine {
         ...(quotaWarning ? { quotaWarning } : {}),
         durationMs: Date.now() - startTs,
       };
+      } catch (err) {
+        this.sessionWarmState.set(session.accountId, { warmTurns: 0, lastRunFailed: true });
+        throw err;
+      }
     });
   }
 
@@ -2575,7 +3797,9 @@ export class GeminiEngine {
         quotaWarning = waited.quotaWarning;
       }
 
-      const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors);
+      const { text, source } = await this.extractMarkdownText(page, latestResponse, selectors, {
+        skipClipboardHook: shouldSkipClipboardExtractForMode(mode),
+      });
       const canvasText =
         mode === "canvas" || mode === "task"
           ? await this.extractCanvasContent(page, selectors)

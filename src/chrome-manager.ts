@@ -53,7 +53,9 @@ const CLIPBOARD_HOOK_SCRIPT = `
             if (Array.isArray(items)) {
               for (const item of items) {
                 if (item && typeof item.getType === 'function' && item.types) {
-                  const plainType = item.types.includes('text/plain') ? 'text/plain' : item.types[0];
+                  const plainType = item.types.includes('text/plain')
+                    ? 'text/plain'
+                    : item.types.find((t) => typeof t === 'string' && t.startsWith('text/'));
                   if (plainType) {
                     const blob = await item.getType(plainType);
                     const text = await blob.text();
@@ -285,16 +287,11 @@ export class ChromeManager {
       "}",
     ].join("\n");
 
-    const tmpPs1 = path.join(
-      os.tmpdir(),
-      `gwb-cleanup-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.ps1`,
-    );
     try {
-      fs.writeFileSync(tmpPs1, `\uFEFF${psScript}\r\n`, "utf8");
       const rawBuf = execFileSync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1],
-        { windowsHide: true, timeout: 10000 },
+        ["-NoProfile", "-NonInteractive", "-Command", "-"],
+        { input: `${psScript}\r\n`, windowsHide: true, timeout: 10000 },
       );
       const out = rawBuf.toString("utf8").trim();
       if (/^VISIBLE:/m.test(out)) {
@@ -312,12 +309,6 @@ export class ChromeManager {
       }
     } catch {
       // Non-fatal: proceed to normal launch check
-    } finally {
-      try {
-        if (fs.existsSync(tmpPs1)) fs.unlinkSync(tmpPs1);
-      } catch {
-        // ignore cleanup failure
-      }
     }
     return { hadVisibleWindow: false, cleanedCount: 0 };
   }

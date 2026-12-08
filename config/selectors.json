@@ -42,6 +42,7 @@
   "modelPickerButton": [
     "button[data-test-id='bard-mode-menu-button']",
     "button[aria-label*='Open mode picker' i]",
+    "button[aria-label*='mode picker' i]",
     "bard-mode-switcher button",
     "button[aria-haspopup='menu']:has-text(/Auto|Gemini|Flash|Pro|Thinking|Hydrogen|Neon|Carbon/i)",
     "button[aria-label*='model' i]",
@@ -172,6 +173,17 @@
     "message-content",
     "[data-test-id='model-response']",
     ".model-response-text"
+  ],
+  "redoResponseButton": [
+    "button[aria-label='Redo']",
+    "button[aria-label='Try again']",
+    "button[aria-label='Regenerate']",
+    "button[aria-label*='Redo' i]",
+    "button[aria-label*='Try again' i]",
+    "button[aria-label*='重新生成']",
+    "button[aria-label*='重试']",
+    "button:has(mat-icon[fonticon='refresh'])",
+    "button:has([data-mat-icon-name='refresh'])"
   ],
   "copyResponseButton": [
     "button[aria-label='Copy response']",

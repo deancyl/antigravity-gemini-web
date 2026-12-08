@@ -1,7 +1,11 @@
-import { BridgeConfig, BridgeError } from "./types.js";
+import { BridgeConfig, BridgeError, InteractionMode } from "./types.js";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function isHeavyMediaMode(mode?: InteractionMode): boolean {
+  return mode === "image" || mode === "video";
 }
 
 export interface ExecutionGuardStatus {
@@ -12,6 +16,7 @@ export interface ExecutionGuardStatus {
   circuitBreakerOpenUntil: string | null;
   circuitBreakerReason: string | null;
   requestsLastMinute: number;
+  consecutiveGenerationFailures: number;
 }
 
 interface Waiter {
@@ -33,6 +38,10 @@ export class ExecutionGuard {
     | "maxGlobalConcurrency"
     | "minGlobalStaggerMs"
     | "minAccountIntervalMs"
+    | "mediaMinGlobalStaggerMs"
+    | "mediaMinAccountIntervalMs"
+    | "consecutiveGenerationFailureLimit"
+    | "softFailureBreakerMinutes"
     | "maxRequestsPerMinute"
     | "maxRequestsPerHourPerAccount"
     | "circuitBreakerMinutes"
@@ -45,11 +54,15 @@ export class ExecutionGuard {
 
   private lastGlobalStartMs = 0;
   private readonly lastAccountStartMs = new Map<string, number>();
+  private lastMediaGlobalStartMs = 0;
+  private readonly lastMediaAccountStartMs = new Map<string, number>();
   private readonly globalMinuteWindow: number[] = [];
   private readonly accountHourWindows = new Map<string, number[]>();
 
   private circuitOpenUntilMs = 0;
   private circuitReason: string | null = null;
+  private consecutiveGenerationFailures = 0;
+  private lastGenerationFailureMs = 0;
 
   constructor(
     config: Pick<
@@ -57,6 +70,10 @@ export class ExecutionGuard {
       | "maxGlobalConcurrency"
       | "minGlobalStaggerMs"
       | "minAccountIntervalMs"
+      | "mediaMinGlobalStaggerMs"
+      | "mediaMinAccountIntervalMs"
+      | "consecutiveGenerationFailureLimit"
+      | "softFailureBreakerMinutes"
       | "maxRequestsPerMinute"
       | "maxRequestsPerHourPerAccount"
       | "circuitBreakerMinutes"
@@ -80,11 +97,12 @@ export class ExecutionGuard {
       circuitBreakerOpenUntil: open ? new Date(this.circuitOpenUntilMs).toISOString() : null,
       circuitBreakerReason: open ? this.circuitReason : null,
       requestsLastMinute: this.globalMinuteWindow.length,
+      consecutiveGenerationFailures: this.consecutiveGenerationFailures,
     };
   }
 
-  tripCircuitBreaker(reason: string, nowMs = Date.now()): string {
-    const mins = Math.max(1, this.config.circuitBreakerMinutes || 10);
+  tripCircuitBreaker(reason: string, nowMs = Date.now(), customMinutes?: number): string {
+    const mins = Math.max(1, customMinutes ?? this.config.circuitBreakerMinutes ?? 10);
     this.circuitOpenUntilMs = nowMs + mins * 60 * 1000;
     this.circuitReason = reason;
     return new Date(this.circuitOpenUntilMs).toISOString();
@@ -93,6 +111,35 @@ export class ExecutionGuard {
   clearCircuitBreaker(): void {
     this.circuitOpenUntilMs = 0;
     this.circuitReason = null;
+    this.consecutiveGenerationFailures = 0;
+    this.lastGenerationFailureMs = 0;
+  }
+
+  recordGenerationSuccess(): void {
+    this.consecutiveGenerationFailures = 0;
+    this.lastGenerationFailureMs = 0;
+  }
+
+  recordGenerationFailure(
+    reason: string,
+    nowMs = Date.now(),
+  ): { count: number; tripped: boolean; untilIso: string | null } {
+    if (this.lastGenerationFailureMs > 0 && nowMs - this.lastGenerationFailureMs > 10 * 60_000) {
+      this.consecutiveGenerationFailures = 0;
+    }
+    this.consecutiveGenerationFailures += 1;
+    this.lastGenerationFailureMs = nowMs;
+    const limit = Math.max(1, this.config.consecutiveGenerationFailureLimit ?? 2);
+    if (this.consecutiveGenerationFailures >= limit) {
+      const softMins = Math.max(1, this.config.softFailureBreakerMinutes ?? 5);
+      const untilIso = this.tripCircuitBreaker(
+        `连续 ${this.consecutiveGenerationFailures} 次生成返回通用失败（疑似服务端拥塞或软限流）: ${reason}`,
+        nowMs,
+        softMins,
+      );
+      return { count: this.consecutiveGenerationFailures, tripped: true, untilIso };
+    }
+    return { count: this.consecutiveGenerationFailures, tripped: false, untilIso: null };
   }
 
   assertCircuitClosed(nowMs = Date.now()): void {
@@ -185,21 +232,41 @@ export class ExecutionGuard {
   }
 
   async acquireExecution<T>(
-    options: { allowParallel: boolean; accountId: string },
+    options: { allowParallel: boolean; accountId: string; mode?: InteractionMode },
     fn: () => Promise<T>,
   ): Promise<T> {
     this.assertCircuitClosed();
-    await this.acquireSlot(options.allowParallel);
+    const heavyMedia = isHeavyMediaMode(options.mode);
+    const effectiveAllowParallel = heavyMedia ? false : options.allowParallel;
+    await this.acquireSlot(effectiveAllowParallel);
     try {
       this.assertCircuitClosed();
       this.checkAndRecordRateLimit(options.accountId);
 
-      // Apply anti-burst pacing (global stagger + per-account minimum interval)
+      // Apply anti-burst pacing (global stagger + per-account minimum interval, stricter for image/video)
       const now = Date.now();
       const globalWait = Math.max(0, this.lastGlobalStartMs + (this.config.minGlobalStaggerMs || 0) - now);
       const accLast = this.lastAccountStartMs.get(options.accountId) ?? 0;
       const accWait = Math.max(0, accLast + (this.config.minAccountIntervalMs || 0) - now);
-      const waitMs = Math.max(globalWait, accWait);
+      let waitMs = Math.max(globalWait, accWait);
+      if (heavyMedia) {
+        const mediaGlobalMin = Math.max(
+          this.config.minGlobalStaggerMs || 0,
+          this.config.mediaMinGlobalStaggerMs ?? 12000,
+        );
+        const mediaAccMin = Math.max(
+          this.config.minAccountIntervalMs || 0,
+          this.config.mediaMinAccountIntervalMs ?? 25000,
+        );
+        const mediaGlobalWait =
+          this.lastMediaGlobalStartMs > 0
+            ? Math.max(0, this.lastMediaGlobalStartMs + mediaGlobalMin - now)
+            : 0;
+        const mediaAccLast = this.lastMediaAccountStartMs.get(options.accountId) ?? 0;
+        const mediaAccWait =
+          mediaAccLast > 0 ? Math.max(0, mediaAccLast + mediaAccMin - now) : 0;
+        waitMs = Math.max(waitMs, mediaGlobalWait, mediaAccWait);
+      }
       if (waitMs > 0) {
         await sleep(waitMs);
       }
@@ -207,6 +274,10 @@ export class ExecutionGuard {
       const startMark = Date.now();
       this.lastGlobalStartMs = startMark;
       this.lastAccountStartMs.set(options.accountId, startMark);
+      if (heavyMedia) {
+        this.lastMediaGlobalStartMs = startMark;
+        this.lastMediaAccountStartMs.set(options.accountId, startMark);
+      }
       this.busyAccounts.add(options.accountId);
 
       return await fn();

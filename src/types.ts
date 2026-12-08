@@ -121,6 +121,7 @@ export type BridgeErrorCode =
   | "MODE_NOT_FOUND"
   | "GEM_NOT_FOUND"
   | "SELECTOR_FAILED"
+  | "GENERATION_FAILED"
   | "TIMEOUT"
   | "INVALID_INPUT"
   | "INTERNAL_ERROR";
@@ -163,6 +164,11 @@ export interface BridgeConfig {
   maxGlobalConcurrency: number;
   minGlobalStaggerMs: number;
   minAccountIntervalMs: number;
+  mediaMinGlobalStaggerMs?: number;
+  mediaMinAccountIntervalMs?: number;
+  generationFailureBackoffMs?: number;
+  consecutiveGenerationFailureLimit?: number;
+  softFailureBreakerMinutes?: number;
   maxRequestsPerMinute: number;
   maxRequestsPerHourPerAccount: number;
   circuitBreakerMinutes: number;
@@ -201,6 +207,7 @@ export interface SelectorsConfig {
   taskActiveIndicators?: string[];
   deepResearchConfirmButton: string[];
   responseContainers: string[];
+  redoResponseButton?: string[];
   copyResponseButton: string[];
   canvasPanel: string[];
   generatedImages: string[];
@@ -269,6 +276,8 @@ export interface AskResult {
   thinkingLevelActive?: ThinkingLevel;
   mode: InteractionMode;
   text: string;
+  fullTextPath?: string;
+  fullTextChars?: number;
   markdownSource: "clipboard_hook" | "dom_fallback";
   canvasText?: string;
   media: MediaAsset[];
