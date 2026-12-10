@@ -790,6 +790,7 @@ export async function main(): Promise<void> {
     const selectors = loadSelectors(paths);
     const browser = detectBrowserExecutable(config);
     const running = await client.getRunningDaemon();
+    const diagnostics = running ? await client.getDiagnostics() : null;
     console.log(
       JSON.stringify(
         {
@@ -801,6 +802,14 @@ export async function main(): Promise<void> {
           daemonInfo: running
             ? { pid: running.pid, host: running.host, port: running.port, startedAt: running.startedAt }
             : null,
+          ...(diagnostics
+            ? {
+                buildStale: diagnostics.buildStale,
+                guard: diagnostics.guard,
+                accounts: diagnostics.accounts,
+                uiUrl: running ? `http://${running.host}:${running.port}/ui` : undefined,
+              }
+            : {}),
           config: {
             daemonPort: config.daemonPort,
             cdpPortBase: config.cdpPortBase,
@@ -814,6 +823,11 @@ export async function main(): Promise<void> {
         2,
       ),
     );
+    return;
+  }
+
+  if (command === "guard-reset") {
+    console.log(JSON.stringify(await client.resetGuard(), null, 2));
     return;
   }
 

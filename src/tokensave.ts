@@ -2547,6 +2547,104 @@ export function extractFencedPatchBlocks(
   return results;
 }
 
+const BOILERPLATE_LINE_RE = /^[\s{}\[\]();,:/*#'"`-]+$|^(?:try|catch|finally|else|do|return|break|continue|pass)\s*[{(:;]?$/i;
+
+export function findClosestPatchHint(
+  currentContent: string,
+  searchBlock: string,
+  maxFileChars = 1_048_576,
+): string {
+  if (!currentContent || !searchBlock || currentContent.length > maxFileChars || searchBlock.length > 16_384) {
+    return "";
+  }
+  const fileLines = currentContent.split("\n");
+  const targetLines = searchBlock.split("\n");
+  const win = targetLines.length;
+  if (fileLines.length === 0 || win === 0) return "";
+
+  const normTarget = targetLines.map((l) => l.trim()).filter(Boolean);
+  if (normTarget.length === 0) return "";
+
+  // Pick up to 3 high-entropy anchor lines (longest non-boilerplate lines)
+  const anchors = [...normTarget]
+    .filter((l) => l.length >= 8 && !BOILERPLATE_LINE_RE.test(l))
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 3);
+
+  const maxStart = Math.max(0, fileLines.length - win);
+  const candidateSet = new Set<number>();
+  if (anchors.length > 0) {
+    for (let i = 0; i < fileLines.length; i += 1) {
+      const trimmed = fileLines[i].trim();
+      if (!trimmed) continue;
+      for (const anchor of anchors) {
+        const probe = anchor.slice(0, Math.min(32, anchor.length));
+        if (trimmed.includes(probe) || (trimmed.length >= 12 && anchor.includes(trimmed.slice(0, 24)))) {
+          const start = Math.max(0, Math.min(maxStart, i - Math.floor(win / 2)));
+          for (let offset = -2; offset <= 2; offset += 1) {
+            const s = start + offset;
+            if (s >= 0 && s <= maxStart) candidateSet.add(s);
+          }
+          break;
+        }
+      }
+      if (candidateSet.size >= 400) break;
+    }
+  }
+  if (candidateSet.size === 0) {
+    const step = maxStart <= 400 ? 1 : Math.max(1, Math.floor(maxStart / 400));
+    for (let s = 0; s <= maxStart; s += step) {
+      candidateSet.add(s);
+    }
+  }
+
+  const targetCounts = new Map<string, number>();
+  for (const t of normTarget) {
+    targetCounts.set(t, (targetCounts.get(t) ?? 0) + 1);
+  }
+
+  let bestScore = 0;
+  let bestStart = 0;
+  for (const start of candidateSet) {
+    const slice = fileLines.slice(start, start + win);
+    const seen = new Map<string, number>();
+    let matched = 0;
+    for (const raw of slice) {
+      const t = raw.trim();
+      if (!t) continue;
+      const limit = targetCounts.get(t) ?? 0;
+      const cur = seen.get(t) ?? 0;
+      if (cur < limit) {
+        matched += 1;
+        seen.set(t, cur + 1);
+      } else if (t.length >= 12) {
+        // Partial prefix/substring credit for slightly drifted lines
+        for (const key of targetCounts.keys()) {
+          if (key.length >= 12 && (t.includes(key.slice(0, 18)) || key.includes(t.slice(0, 18)))) {
+            matched += 0.5;
+            break;
+          }
+        }
+      }
+    }
+    const score = matched / normTarget.length;
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+    }
+  }
+
+  if (bestScore < 0.4) return "";
+  const endLine = Math.min(fileLines.length, bestStart + win);
+  const previewLines = fileLines
+    .slice(bestStart, Math.min(endLine, bestStart + 6))
+    .map((l, idx) => `L${bestStart + 1 + idx}: ${l.slice(0, 110)}`);
+  let preview = previewLines.join("\n");
+  if (preview.length > 420) preview = `${preview.slice(0, 417)}...`;
+  const pct = Math.min(99, Math.round(bestScore * 100));
+  return `\n最接近候选区段 L${bestStart + 1}-L${endLine} (~${pct}% 相似):\n${preview}`;
+}
+
 export function applyPatchHunksToContent(
   originalContent: string,
   hunks: PatchHunk[],
@@ -2590,9 +2688,10 @@ export function applyPatchHunksToContent(
     }
 
     if (matchedStarts.length === 0) {
+      const hint = findClosestPatchHint(current, search);
       throw new BridgeError(
         "INVALID_INPUT",
-        `补丁 ${relPath} 第 ${idx + 1} 块未在目标文件中找到精确匹配（SEARCH 首行: "${search.split("\n")[0].slice(0, 60)}"）`,
+        `补丁 ${relPath} 第 ${idx + 1} 块未在目标文件中找到精确匹配（SEARCH 首行: "${search.split("\n")[0].slice(0, 60)}"）${hint}`,
       );
     }
     if (matchedStarts.length > 1) {
@@ -3612,17 +3711,51 @@ interface BackupManifest {
     targetPath: string;
     existedBefore: boolean;
     backupPath?: string;
+    postApplySha256?: string;
   }>;
 }
 
-function restoreFromBackup(backupDir: string): number {
+function sha256Buffer(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function sha256FileIfExists(filePath: string): string | undefined {
+  if (!fs.existsSync(filePath)) return undefined;
+  return sha256Buffer(fs.readFileSync(filePath));
+}
+
+function restoreFromBackup(
+  backupDir: string,
+  options?: { force?: boolean },
+): {
+  restored: number;
+  skippedConflicts: Array<{ relativePath: string; reason: string; backupPath?: string }>;
+} {
   const manifestPath = path.join(backupDir, "backup-manifest.json");
   if (!fs.existsSync(manifestPath)) {
     throw new BridgeError("INVALID_INPUT", `未找到备份清单，无法回滚: ${manifestPath}`);
   }
   const manifest = JSON.parse(readTextUtf8Sig(manifestPath)) as BackupManifest;
+  const force = options?.force === true;
   let restored = 0;
+  const skippedConflicts: Array<{ relativePath: string; reason: string; backupPath?: string }> = [];
+
   for (const entry of manifest.entries) {
+    if (!force && entry.postApplySha256) {
+      const currentSha = sha256FileIfExists(entry.targetPath);
+      if (currentSha !== entry.postApplySha256) {
+        skippedConflicts.push({
+          relativePath: entry.relativePath,
+          reason:
+            currentSha === undefined
+              ? "目标文件在回滚前已被外部删除，已跳过回滚以保护现场"
+              : "目标文件在写入后被并发修改（SHA-256 漂移），已跳过回滚以保护人工改动",
+          ...(entry.backupPath ? { backupPath: entry.backupPath } : {}),
+        });
+        continue;
+      }
+    }
+
     if (entry.existedBefore && entry.backupPath && fs.existsSync(entry.backupPath)) {
       const rawBuf = fs.readFileSync(entry.backupPath);
       writeBufferAtomic(entry.targetPath, rawBuf);
@@ -3632,7 +3765,7 @@ function restoreFromBackup(backupDir: string): number {
       restored += 1;
     }
   }
-  return restored;
+  return { restored, skippedConflicts };
 }
 
 const DANGEROUS_VERIFY_PATTERNS: Array<{ re: RegExp; reason: string }> = [
@@ -3685,37 +3818,249 @@ function isInsideAllowedPaths(relPath: string, allowedPaths: string[]): boolean 
   return false;
 }
 
-function runVerifyCommand(workspaceRoot: string, command: string): {
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const THIRD_PARTY_FRAME_RE = /(?:node_modules[\\/]|site-packages[\\/]|dist-packages[\\/]|[\\/]\.venv[\\/]|[\\/]_pytest[\\/])/i;
+const FAIL_SIGNAL_RE =
+  /(?:error\s+TS\d+:|error\[E\d+\]:|\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|ValueError|RuntimeError|Error:|FAIL|FAILED|not ok \d+|Traceback|Exception|fatal:|timed out|ETIMEDOUT)\b|^\s*[✖×✕]\s|^\s*E\s{2,}|^\s*>\s{2,}|^\s*(?:actual|expected):|---\s*FAIL:)/i;
+
+function joinLinesBounded(lines: string[], maxChars: number): string {
+  const out: string[] = [];
+  let total = 0;
+  for (const ln of lines) {
+    const add = ln.length + (out.length > 0 ? 1 : 0);
+    if (total + add > maxChars) {
+      const rem = maxChars - total - (out.length > 0 ? 1 : 0);
+      if (rem > 40) {
+        out.push(`${ln.slice(0, rem - 16)}... [compacted]`);
+      }
+      break;
+    }
+    out.push(ln);
+    total += add;
+  }
+  return out.join("\n").trim();
+}
+
+export function compactVerifyOutput(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+  options?: { maxChars?: number; timedOut?: boolean },
+): { text: string; compacted: boolean; rawChars: number } {
+  const maxChars = Math.max(200, options?.maxChars ?? (exitCode === 0 ? 800 : 2400));
+  const rawCombined = `${stdout || ""}\n${stderr || ""}`.trim();
+  const rawChars = rawCombined.length;
+  const cleaned = rawCombined.replace(ANSI_ESCAPE_RE, "").replace(/\r\n/g, "\n");
+  const timeoutPrefix = options?.timedOut ? "[VERIFY TIMEOUT: 60s]\n" : "";
+
+  if (!cleaned) {
+    return { text: timeoutPrefix.trim(), compacted: false, rawChars };
+  }
+
+  // Preserve valid JSON payloads without breaking structure
+  if (cleaned[0] === "{" || cleaned[0] === "[") {
+    try {
+      const parsed = JSON.parse(cleaned);
+      const minified = JSON.stringify(parsed);
+      if (minified.length <= maxChars) {
+        return {
+          text: `${timeoutPrefix}${minified}`,
+          compacted: minified.length < rawChars,
+          rawChars,
+        };
+      }
+    } catch {
+      // fall through to text compaction
+    }
+  }
+
+  const nonEmpty = cleaned
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+
+  if (exitCode === 0) {
+    if (cleaned.length <= Math.min(maxChars, 1200)) {
+      return { text: cleaned, compacted: cleaned.length < rawChars, rawChars };
+    }
+    const summaryLines = nonEmpty.filter(
+      (ln) =>
+        !/^\s*(?:> |npm warn|npm notice|collecting |ok\s+\d+\s+-)/i.test(ln) &&
+        /\b(?:passed|pass|tests?|ok|ran \d+|finished|test result:|skipped|warning)\b/i.test(ln),
+    );
+    const chosen = summaryLines.length > 0 ? summaryLines.slice(-10) : nonEmpty.slice(-10);
+    // Keep from the tail backward so final summary lines are never dropped by maxChars
+    const tailKept: string[] = [];
+    let tailChars = 0;
+    for (let i = chosen.length - 1; i >= 0; i -= 1) {
+      const ln = chosen[i];
+      const add = ln.length + (tailKept.length > 0 ? 1 : 0);
+      if (tailChars + add > maxChars && tailKept.length > 0) break;
+      tailKept.push(ln);
+      tailChars += add;
+    }
+    const compactedText = joinLinesBounded(tailKept.reverse(), maxChars);
+    return { text: compactedText, compacted: true, rawChars };
+  }
+
+  // Failure path: drop noisy third-party frames unless they are explicit error headers
+  const filtered = nonEmpty.filter((ln) => {
+    if (/^\s*(?:npm warn|npm notice|Compiling |Checking |Downloading |Fresh )/i.test(ln)) {
+      return false;
+    }
+    if (THIRD_PARTY_FRAME_RE.test(ln) && !/^(?:FAIL|FAILED|ERROR|AssertionError)/i.test(ln.trim())) {
+      return false;
+    }
+    return true;
+  });
+
+  const selected = new Set<number>();
+  let inShortSummary = false;
+  for (let i = 0; i < filtered.length; i += 1) {
+    const ln = filtered[i];
+    if (/short test summary info/i.test(ln)) {
+      inShortSummary = true;
+      selected.add(i);
+      continue;
+    }
+    if (inShortSummary) {
+      selected.add(i);
+      continue;
+    }
+    if (FAIL_SIGNAL_RE.test(ln)) {
+      for (let k = Math.max(0, i - 2); k <= Math.min(filtered.length - 1, i + 5); k += 1) {
+        selected.add(k);
+      }
+    }
+  }
+
+  // Always retain the last 20 lines for final summary context
+  for (let i = Math.max(0, filtered.length - 20); i < filtered.length; i += 1) {
+    selected.add(i);
+  }
+
+  const kept = Array.from(selected)
+    .sort((a, b) => a - b)
+    .map((idx) => filtered[idx]);
+  const body = joinLinesBounded(kept.length > 0 ? kept : nonEmpty.slice(-25), Math.max(120, maxChars - timeoutPrefix.length));
+  const finalText = `${timeoutPrefix}${body}`.trim();
+  return {
+    text: finalText,
+    compacted: finalText.length < rawChars || cleaned.length < rawChars,
+    rawChars,
+  };
+}
+
+export function resolveWorkspaceVenvEnv(
+  workspaceRoot: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { env: NodeJS.ProcessEnv; venvPath?: string } {
+  const nextEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  if (nextEnv.VIRTUAL_ENV && nextEnv.VIRTUAL_ENV.trim()) {
+    return { env: nextEnv };
+  }
+
+  const binSubdir = process.platform === "win32" ? "Scripts" : "bin";
+  const pyExe = process.platform === "win32" ? "python.exe" : "python";
+
+  for (const name of [".venv", "venv"]) {
+    const candidate = path.join(workspaceRoot, name);
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const stat = fs.lstatSync(candidate);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      const binDir = path.join(candidate, binSubdir);
+      const pyPath = path.join(binDir, pyExe);
+      if (!fs.existsSync(pyPath)) continue;
+
+      const pathKey = Object.keys(nextEnv).find((k) => k.toLowerCase() === "path") ?? "PATH";
+      const existingPath = nextEnv[pathKey] ?? "";
+      const parts = existingPath.split(path.delimiter).filter(Boolean);
+      const alreadyFirst =
+        parts.length > 0 &&
+        (process.platform === "win32"
+          ? parts[0].toLowerCase() === binDir.toLowerCase()
+          : parts[0] === binDir);
+      nextEnv[pathKey] = alreadyFirst ? existingPath : [binDir, ...parts].join(path.delimiter);
+      nextEnv.VIRTUAL_ENV = candidate;
+      delete nextEnv.PYTHONHOME;
+      return { env: nextEnv, venvPath: candidate };
+    } catch {
+      // fail-open on unreadable candidate
+    }
+  }
+  return { env: nextEnv };
+}
+
+function runVerifyCommand(
+  workspaceRoot: string,
+  command: string,
+  logDir?: string,
+): {
   command: string;
   exitCode: number;
   passed: boolean;
   outputTail: string;
+  timedOut?: boolean;
+  fullLogPath?: string;
+  venvPath?: string;
+  compacted?: boolean;
+  rawChars?: number;
 } {
   assertSafeVerifyCommand(command);
+  const { env, venvPath } = resolveWorkspaceVenvEnv(workspaceRoot, process.env);
   const proc =
     process.platform === "win32"
       ? spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
           cwd: workspaceRoot,
+          env,
           windowsHide: true,
           timeout: 60_000,
         })
       : spawnSync("sh", ["-c", command], {
           cwd: workspaceRoot,
+          env,
           timeout: 60_000,
         });
 
+  const timedOut = (proc.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
   const stdout = decodeBufferSafe(proc.stdout);
   const stderr = decodeBufferSafe(proc.stderr);
-  const combined = `${stdout}\n${stderr}`.trim();
-  const exitCode = typeof proc.status === "number" ? proc.status : 1;
-  const maxTail = exitCode === 0 ? 500 : 1600;
-  const outputTail =
-    combined.length > maxTail ? `...\n${combined.slice(combined.length - maxTail)}` : combined;
+  const exitCode = !timedOut && typeof proc.status === "number" ? proc.status : 1;
+
+  let fullLogPath: string | undefined;
+  if (logDir) {
+    try {
+      ensureDir(logDir);
+      fullLogPath = path.join(logDir, "verify-full.log");
+      const fullPayload = [
+        `# command: ${command}`,
+        `# exitCode: ${exitCode}${timedOut ? " (ETIMEDOUT)" : ""}`,
+        ...(venvPath ? [`# venv: ${venvPath}`] : []),
+        "",
+        "--- STDOUT ---",
+        stdout,
+        "",
+        "--- STDERR ---",
+        stderr,
+      ].join("\n");
+      writeTextAtomic(fullLogPath, fullPayload);
+    } catch {
+      fullLogPath = undefined;
+    }
+  }
+
+  const compacted = compactVerifyOutput(stdout, stderr, exitCode, { timedOut });
   return {
     command,
     exitCode,
-    passed: exitCode === 0,
-    outputTail,
+    passed: exitCode === 0 && !timedOut,
+    outputTail: compacted.text,
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(fullLogPath ? { fullLogPath } : {}),
+    ...(venvPath ? { venvPath } : {}),
+    compacted: compacted.compacted,
+    rawChars: compacted.rawChars,
   };
 }
 
@@ -3742,15 +4087,16 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
 
   const backupDir = path.join(outDir, "backup");
   if (options.rollback) {
-    const restoredCount = restoreFromBackup(backupDir);
+    const rb = restoreFromBackup(backupDir, { force: options.force === true });
     return {
       taskId: safeTaskId,
       dryRun: false,
-      rolledBack: true,
+      rolledBack: rb.restored > 0 || rb.skippedConflicts.length === 0,
+      ...(rb.skippedConflicts.length > 0 ? { rollbackConflicts: rb.skippedConflicts } : {}),
       workspaceRoot,
       backupDir,
       files: [],
-      appliedCount: restoredCount,
+      appliedCount: rb.restored,
       audit: { passed: true, issues: [], checkedFiles: 0 },
     };
   }
@@ -3958,14 +4304,17 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
   // Phase 2: Atomic write staged files (auto-rollback on any mid-flight write error)
   let appliedCount = 0;
   try {
-    for (const { sf, entry } of toApply) {
+    for (let idx = 0; idx < toApply.length; idx += 1) {
+      const { sf, entry } = toApply[idx];
       const newContent = resolvedContents.get(entry.relativePath) ?? readTextUtf8Sig(sf.stagedPath);
       writeTextAtomic(entry.targetPath, newContent);
+      backupManifest.entries[idx].postApplySha256 = sha256FileIfExists(entry.targetPath);
       appliedCount += 1;
     }
+    writeJsonAtomic(path.join(backupDir, "backup-manifest.json"), backupManifest);
   } catch (err) {
     try {
-      restoreFromBackup(backupDir);
+      restoreFromBackup(backupDir, { force: true });
     } catch {
       // preserve original error
     }
@@ -3974,11 +4323,15 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
 
   let verifyResult: TokenSaveApplyResult["verify"];
   let rolledBack = false;
+  let rollbackConflicts: TokenSaveApplyResult["rollbackConflicts"];
   if (options.verifyCmd && options.verifyCmd.trim()) {
-    verifyResult = runVerifyCommand(workspaceRoot, options.verifyCmd.trim());
+    verifyResult = runVerifyCommand(workspaceRoot, options.verifyCmd.trim(), outDir);
     if (!verifyResult.passed && options.rollbackOnVerifyFail !== false) {
-      restoreFromBackup(backupDir);
-      rolledBack = true;
+      const rb = restoreFromBackup(backupDir, { force: false });
+      rolledBack = rb.restored > 0 || rb.skippedConflicts.length === 0;
+      if (rb.skippedConflicts.length > 0) {
+        rollbackConflicts = rb.skippedConflicts;
+      }
     }
   }
 
@@ -3986,6 +4339,7 @@ export function applyStagedFiles(options: ApplyStagedOptions): TokenSaveApplyRes
     taskId: safeTaskId,
     dryRun: false,
     ...(rolledBack ? { rolledBack: true } : {}),
+    ...(rollbackConflicts ? { rollbackConflicts } : {}),
     workspaceRoot,
     diffPatchPath,
     backupDir,

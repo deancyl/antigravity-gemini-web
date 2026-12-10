@@ -10,6 +10,7 @@ import {
   isTierStale,
   resolveAccountCandidates,
 } from "./account-router.js";
+import { detectBrowserExecutable } from "./browser-finder.js";
 import { ChromeManager } from "./chrome-manager.js";
 import { ExecutionGuard } from "./execution-guard.js";
 import { extractConversationIdFromUrl, GeminiEngine, classifyMediaOutcome } from "./gemini-engine.js";
@@ -123,6 +124,121 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
     });
     req.on("error", reject);
   });
+}
+
+function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
+  const proxyHeaders = [
+    "x-forwarded-for",
+    "forwarded",
+    "cf-connecting-ip",
+    "x-real-ip",
+    "via",
+  ];
+  for (const h of proxyHeaders) {
+    if (req.headers[h] !== undefined) return false;
+  }
+  const addr = req.socket?.remoteAddress || "";
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function renderStatusUiHtml(bridgeToken: string): string {
+  const escapedToken = JSON.stringify(bridgeToken);
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>gemini-web-bridge 本机状态看板</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 20px; background: #0f172a; color: #e2e8f0; }
+  h1 { font-size: 18px; margin: 0 0 12px; display: flex; align-items: center; gap: 10px; }
+  .bar { display: flex; gap: 8px; margin-bottom: 14px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
+  button.warn { background: #dc2626; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; color: #93c5fd; }
+  .kv { font-size: 12px; line-height: 1.7; font-family: ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #334155; }
+  .ok { color: #4ade80; } .bad { color: #f87171; } .muted { color: #94a3b8; }
+</style>
+</head>
+<body>
+<h1>gemini-web-bridge 本机状态看板 <span id="ver" class="muted"></span></h1>
+<div class="bar">
+  <button id="btnRefresh">刷新状态</button>
+  <button id="btnReset" class="warn">复位软失败熔断器</button>
+  <span id="msg" class="muted" style="line-height:28px;font-size:12px;"></span>
+</div>
+<div class="grid">
+  <div class="card"><h2>守护进程与构建</h2><div id="daemon" class="kv">加载中...</div></div>
+  <div class="card"><h2>熔断与限流守卫</h2><div id="guard" class="kv">加载中...</div></div>
+</div>
+<div class="card" style="margin-bottom:12px;">
+  <h2>账号状态与冷却</h2>
+  <table><thead><tr><th>账号</th><th>等级</th><th>登录态</th><th>活跃冷却(秒)</th></tr></thead><tbody id="accounts"></tbody></table>
+</div>
+<div class="card">
+  <h2>最近任务（最多 10 条）</h2>
+  <table><thead><tr><th>Task ID</th><th>类型</th><th>账号</th><th>状态</th><th>耗时</th></tr></thead><tbody id="tasks"></tbody></table>
+</div>
+<script>
+const TOKEN = ${escapedToken};
+const $ = (id) => document.getElementById(id);
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c])); }
+async function refresh() {
+  $("msg").textContent = "加载中...";
+  try {
+    const r = await fetch("/api/diagnostics", { cache: "no-store" });
+    const d = await r.json();
+    $("ver").textContent = "v" + (d.version || "?") + " · PID " + d.pid;
+    $("daemon").textContent =
+      "地址: " + d.host + ":" + d.port + "\\n" +
+      "运行: " + d.uptimeSec + "s\\n" +
+      "构建陈旧: " + (d.buildStale ? "是（建议空闲重启）" : "否") + "\\n" +
+      "浏览器: " + (d.browser?.executablePath || "未检测到");
+    const g = d.guard || {};
+    $("guard").textContent =
+      "熔断开启: " + (g.circuitBreakerOpenUntil ? "是 (" + (g.circuitBreakerReason || g.circuitBreakerOpenUntil) + ")" : "否") + "\\n" +
+      "连续软失败: " + (g.consecutiveGenerationFailures ?? 0) + "\\n" +
+      "当前并发: " + (g.activeCount ?? 0) + " · 忙碌账号: " + ((g.busyAccounts || []).join(", ") || "无");
+    $("accounts").innerHTML = (d.accounts || []).map((a) => {
+      const cds = Object.entries(a.cooldownsSec || {}).map(([m, s]) => m + ":" + s + "s").join(", ") || "-";
+      return "<tr><td>" + esc(a.id) + (a.isDefault ? " *" : "") + "</td><td>" + esc(a.tier) +
+        "</td><td class='" + (a.loggedIn ? "ok" : "bad") + "'>" + (a.loggedIn ? "已登录" : "未登录") +
+        "</td><td>" + esc(cds) + "</td></tr>";
+    }).join("") || "<tr><td colspan='4' class='muted'>暂无账号</td></tr>";
+    $("tasks").innerHTML = (d.recentTasks || []).map((t) =>
+      "<tr><td>" + esc(t.id) + "</td><td>" + esc(t.type + "/" + t.mode) + "</td><td>" + esc(t.accountId) +
+      "</td><td>" + esc(t.status) + "</td><td>" + esc(t.durationMs != null ? (Math.round(t.durationMs / 100) / 10) + "s" : "-") + "</td></tr>"
+    ).join("") || "<tr><td colspan='5' class='muted'>暂无近期任务</td></tr>";
+    $("msg").textContent = "已更新 " + new Date().toLocaleTimeString();
+  } catch (e) { $("msg").textContent = "加载失败: " + e; }
+}
+$("btnRefresh").onclick = refresh;
+$("btnReset").onclick = async () => {
+  const r = await fetch("/api/guard/reset", { method: "POST", headers: { "x-bridge-token": TOKEN, "content-type": "application/json" }, body: "{}" });
+  $("msg").textContent = r.ok ? "熔断器已复位" : ("复位失败 HTTP " + r.status);
+  refresh();
+};
+refresh();
+</script>
+</body>
+</html>`;
+}
+
+function readPluginVersion(rootDir: string): string {
+  try {
+    const p = path.join(rootDir, "plugin.json");
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(readTextUtf8Sig(p)) as { version?: string };
+      if (parsed.version) return parsed.version;
+    }
+  } catch {
+    // ignore
+  }
+  return "unknown";
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, payload: unknown): void {
@@ -335,12 +451,103 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/diagnostics") {
+        if (!isDirectLoopbackRequest(req)) {
+          sendJson(res, 404, { ok: false, error: { code: "INVALID_INPUT", message: "Not Found" } });
+          return;
+        }
+        const currentDir = path.dirname(fileURLToPath(import.meta.url));
+        const freshness = evaluateBuildFreshness({
+          moduleLoadedAtMs: DAEMON_LOADED_AT_MS,
+          artifactPaths: [
+            path.join(currentDir, "gemini-engine.js"),
+            path.join(currentDir, "daemon.js"),
+          ],
+        });
+        const snap = store.getSnapshot();
+        const nowMs = Date.now();
+        const accounts = Object.values(snap.accounts).map((acc) => {
+          const cooldownsSec: Record<string, number> = {};
+          const rawCds = acc.quotaCooldowns ?? {};
+          for (const [modeKey, entry] of Object.entries(rawCds)) {
+            if (!entry?.until) continue;
+            const remainSec = Math.ceil((Date.parse(entry.until) - nowMs) / 1000);
+            if (Number.isFinite(remainSec) && remainSec > 0) {
+              cooldownsSec[modeKey] = remainSec;
+            }
+          }
+          return {
+            id: acc.id,
+            isDefault: acc.id === snap.defaultAccount,
+            tier: acc.tier ?? "unknown",
+            loggedIn: acc.lastAuthStatus === "authenticated",
+            authStatus: acc.lastAuthStatus ?? "unknown",
+            cooldownsSec,
+          };
+        });
+        const recentTasks = Object.values(snap.tasks)
+          .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
+          .slice(0, 10)
+          .map((t) => ({
+            id: t.id,
+            type: t.type,
+            mode: t.mode,
+            accountId: t.accountId,
+            status: t.status,
+            updatedAt: t.updatedAt,
+            ...(t.result?.durationMs != null ? { durationMs: t.result.durationMs } : {}),
+          }));
+        const browser = detectBrowserExecutable(config);
+        sendJson(res, 200, {
+          ok: true,
+          app: "gemini-web-bridge",
+          version: readPluginVersion(paths.rootDir),
+          pid: process.pid,
+          host,
+          port,
+          startedAt,
+          uptimeSec: Math.round(process.uptime()),
+          buildStale: freshness.buildStale,
+          ...(freshness.buildUpdatedAt ? { buildUpdatedAt: freshness.buildUpdatedAt } : {}),
+          browser,
+          accounts,
+          activeSessions: chromeManager.getActiveSessionSummary(),
+          guard: guard.getStatus(),
+          recentTasks,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/ui") {
+        if (!isDirectLoopbackRequest(req)) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Not Found");
+          return;
+        }
+        const html = renderStatusUiHtml(token);
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end(html);
+        return;
+      }
+
       // Token guard for all non-health endpoints
       const reqToken = req.headers["x-bridge-token"];
       if (reqToken !== token) {
         sendJson(res, 403, {
           ok: false,
           error: { code: "INVALID_INPUT", message: "无效或缺失 x-bridge-token" },
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/guard/reset") {
+        guard.clearCircuitBreaker();
+        sendJson(res, 200, {
+          ok: true,
+          guard: guard.getStatus(),
         });
         return;
       }

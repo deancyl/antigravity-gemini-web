@@ -742,13 +742,37 @@ export function snapshotGoalBaselineFiles(
 export function rollbackGoalBaseline(
   paths: BridgePaths,
   goalId: string,
-): { goalId: string; restoredCount: number; status: TokenSaveGoalState["status"] } {
+  options?: { force?: boolean },
+): {
+  goalId: string;
+  restoredCount: number;
+  skippedConflicts?: Array<{ relativePath: string; reason: string; backupPath?: string }>;
+  status: TokenSaveGoalState["status"];
+} {
   const state = getGoalState(paths, goalId);
   const { goalFile } = resolveGoalFile(paths, goalId);
+  const force = options?.force === true;
   let restoredCount = 0;
+  const skippedConflicts: Array<{ relativePath: string; reason: string; backupPath?: string }> = [];
 
   for (const [relPath, entry] of Object.entries(state.baselineFiles)) {
     const targetAbs = assertInsideBaseDir(state.workspaceRoot, path.join(state.workspaceRoot, relPath));
+    if (!force && entry.lastAppliedSha256) {
+      const currentSha = fs.existsSync(targetAbs)
+        ? crypto.createHash("sha256").update(fs.readFileSync(targetAbs)).digest("hex")
+        : undefined;
+      if (currentSha !== entry.lastAppliedSha256) {
+        skippedConflicts.push({
+          relativePath: relPath,
+          reason:
+            currentSha === undefined
+              ? "目标文件在回滚前已被外部删除，已跳过回滚"
+              : "目标文件在最近一轮写入后被并发修改（SHA-256 漂移），已跳过回滚以保护人工改动",
+          ...(entry.backupPath ? { backupPath: entry.backupPath } : {}),
+        });
+        continue;
+      }
+    }
     if (entry.existedBefore && entry.backupPath && fs.existsSync(entry.backupPath)) {
       writeBufferAtomic(targetAbs, fs.readFileSync(entry.backupPath));
       restoredCount += 1;
@@ -759,7 +783,12 @@ export function rollbackGoalBaseline(
   }
   state.updatedAt = new Date().toISOString();
   writeJsonAtomic(goalFile, state);
-  return { goalId: state.goalId, restoredCount, status: state.status };
+  return {
+    goalId: state.goalId,
+    restoredCount,
+    ...(skippedConflicts.length > 0 ? { skippedConflicts } : {}),
+    status: state.status,
+  };
 }
 
 export function stopGoalState(paths: BridgePaths, goalId: string): TokenSaveGoalState {
@@ -856,6 +885,18 @@ export function recordGoalRound(options: {
   }
 
   const changedFiles = (options.changedFiles ?? []).map((f) => f.trim().replace(/\\/g, "/")).filter(Boolean);
+  for (const rel of changedFiles) {
+    const entry = state.baselineFiles[rel];
+    if (!entry) continue;
+    try {
+      const targetAbs = assertInsideBaseDir(state.workspaceRoot, path.join(state.workspaceRoot, rel));
+      if (fs.existsSync(targetAbs) && fs.statSync(targetAbs).isFile()) {
+        entry.lastAppliedSha256 = crypto.createHash("sha256").update(fs.readFileSync(targetAbs)).digest("hex");
+      }
+    } catch {
+      // keep existing hash on unreadable path
+    }
+  }
   const changedFilesHash = crypto
     .createHash("sha256")
     .update([...changedFiles].sort().join("\n") + "|" + (options.notes || "").slice(0, 200))

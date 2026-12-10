@@ -162,6 +162,27 @@ export class DaemonClient {
     return (await resp.json()) as Record<string, unknown>;
   }
 
+  async getDiagnostics(): Promise<Record<string, unknown> | null> {
+    const info = await this.getRunningDaemon();
+    if (!info) return null;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      const resp = await fetch(`http://${info.host}:${info.port}/api/diagnostics`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) return null;
+      return (await resp.json()) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  async resetGuard(): Promise<Record<string, unknown>> {
+    return (await this.request("POST", "/api/guard/reset", {})) as Record<string, unknown>;
+  }
+
   async shutdownIfRunning(options?: {
     force?: boolean;
     drain?: boolean;

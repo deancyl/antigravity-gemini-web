@@ -4463,3 +4463,254 @@ test("batch2-storage-and-build-stale: externalizes large task text cleanly, hydr
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v16-compact-verify-output: strips ANSI/third-party frames, preserves framework assertions and valid JSON", async () => {
+  const tsMod = (await import("../src/tokensave.js")) as any;
+  assert.equal(typeof tsMod.compactVerifyOutput, "function", "compactVerifyOutput must be exported");
+
+  // 1. pytest failure: strips site-packages noise, preserves E assertions & short test summary info
+  const pytestOut = [
+    "\x1b[1m=== test session starts ===\x1b[0m",
+    "collecting ... collected 12 items",
+    ...Array.from({ length: 40 }, (_, i) => `  File "/usr/lib/python3.11/site-packages/_pytest/runner.py", line ${100 + i}, in runtest`),
+    "    >       assert calc_total(2, 3) == 6",
+    "    E       AssertionError: assert 5 == 6",
+    "    tests/test_calc.py:42: AssertionError",
+    "=========================== short test summary info ===========================",
+    "FAILED tests/test_calc.py::test_sum - AssertionError: assert 5 == 6",
+    "1 failed, 11 passed in 1.23s",
+  ].join("\n");
+  const cPy = tsMod.compactVerifyOutput(pytestOut, "", 1, { maxChars: 1200 });
+  assert.equal(cPy.compacted, true);
+  assert.ok(!cPy.text.includes("\x1b["), "ANSI codes must be stripped");
+  assert.ok(!cPy.text.includes("site-packages/_pytest/runner.py"), "site-packages noise must be filtered");
+  assert.ok(cPy.text.includes("AssertionError: assert 5 == 6"));
+  assert.ok(cPy.text.includes("FAILED tests/test_calc.py::test_sum"));
+
+  // 2. node --test / tsc failure: preserves error TS and actual/expected
+  const tsOut = [
+    "> build",
+    "npm warn deprecated foo@1.0.0",
+    ...Array.from({ length: 30 }, (_, i) => `    at Object.<anonymous> (D:/proj/node_modules/some-pkg/index.js:${i}:1)`),
+    "src/app.ts(18,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+    "not ok 1 - should add numbers",
+    "  actual: 5",
+    "  expected: 6",
+  ].join("\n");
+  const cTs = tsMod.compactVerifyOutput(tsOut, "", 1, { maxChars: 1200 });
+  assert.ok(!cTs.text.includes("node_modules/some-pkg"), "node_modules frames must be filtered");
+  assert.ok(cTs.text.includes("error TS2322"));
+  assert.ok(cTs.text.includes("actual: 5"));
+  assert.ok(cTs.text.includes("expected: 6"));
+
+  // 3. Valid JSON is preserved without slicing
+  const jsonOut = JSON.stringify({ ok: false, errors: [{ code: "E1", msg: "bad" }] }, null, 2);
+  const cJson = tsMod.compactVerifyOutput(jsonOut, "", 1, { maxChars: 1200 });
+  assert.doesNotThrow(() => JSON.parse(cJson.text), "valid JSON output must remain valid JSON");
+
+  // 4. Exit code 0 long output compresses to summary
+  const okOut = [
+    ...Array.from({ length: 80 }, (_, i) => `ok ${i + 1} - test case ${i + 1} verbose output padding ${"x".repeat(30)}`),
+    "ℹ tests 80",
+    "ℹ pass 80",
+    "ℹ fail 0",
+  ].join("\n");
+  const cOk = tsMod.compactVerifyOutput(okOut, "", 0, { maxChars: 600 });
+  assert.ok(cOk.text.length <= 600);
+  assert.ok(cOk.text.includes("pass 80"));
+});
+
+test("v16-venv-path-injection: injects workspace .venv into Path/PATH + VIRTUAL_ENV without clobbering existing VIRTUAL_ENV", async () => {
+  const tsMod = (await import("../src/tokensave.js")) as any;
+  assert.equal(typeof tsMod.resolveWorkspaceVenvEnv, "function", "resolveWorkspaceVenvEnv must be exported");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-v16-venv-"));
+  try {
+    const binSubdir = process.platform === "win32" ? "Scripts" : "bin";
+    const pyExe = process.platform === "win32" ? "python.exe" : "python";
+    const venvDir = path.join(tmpDir, ".venv");
+    const binDir = path.join(venvDir, binSubdir);
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, pyExe), "", "utf8");
+
+    // Case-preserving Path key on Windows + PYTHONHOME stripped
+    const baseEnv: NodeJS.ProcessEnv = {
+      Path: `C:\\Windows\\System32${path.delimiter}C:\\Tools`,
+      PYTHONHOME: "C:\\BadPythonHome",
+    };
+    const res = tsMod.resolveWorkspaceVenvEnv(tmpDir, baseEnv);
+    assert.equal(res.venvPath, venvDir);
+    assert.equal(res.env.VIRTUAL_ENV, venvDir);
+    assert.equal(res.env.PYTHONHOME, undefined);
+    assert.ok(String(res.env.Path).startsWith(binDir + path.delimiter));
+    assert.equal(Object.keys(res.env).filter((k) => k.toLowerCase() === "path").length, 1, "must not create duplicate PATH/Path keys");
+
+    // Respect pre-existing VIRTUAL_ENV
+    const presetEnv: NodeJS.ProcessEnv = {
+      Path: "C:\\Windows\\System32",
+      VIRTUAL_ENV: "D:\\CustomVenv",
+    };
+    const resPreset = tsMod.resolveWorkspaceVenvEnv(tmpDir, presetEnv);
+    assert.equal(resPreset.venvPath, undefined);
+    assert.equal(resPreset.env.VIRTUAL_ENV, "D:\\CustomVenv");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v16-rollback-sha256-guard: skips concurrently modified existing & newly created files on verify rollback", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-v16-rollback-"));
+  try {
+    const ws = path.join(tmpDir, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(path.join(ws, "a.ts"), "export const a = 1;\n", "utf8");
+    fs.writeFileSync(path.join(ws, "b.ts"), "export const b = 1;\n", "utf8");
+
+    const paths = buildPaths(path.join(tmpDir, "data"));
+    const taskId = "task-v16-rollback";
+    const outDir = path.join(paths.outputsDir, taskId);
+    const stageDir = path.join(outDir, "staged");
+    fs.mkdirSync(stageDir, { recursive: true });
+    const aStaged = path.join(stageDir, "a.ts");
+    const bStaged = path.join(stageDir, "b.ts");
+    const nStaged = path.join(stageDir, "newfile.ts");
+    fs.writeFileSync(aStaged, "export const a = 2;\n", "utf8");
+    fs.writeFileSync(bStaged, "export const b = 2;\n", "utf8");
+    fs.writeFileSync(nStaged, "export const n = 2;\n", "utf8");
+    writeJsonAtomic(path.join(outDir, "staged-manifest.json"), {
+      taskId,
+      stagedDir: stageDir,
+      files: [
+        { relativePath: "a.ts", stagedPath: aStaged, bytes: 20, lines: 1, kind: "full" },
+        { relativePath: "b.ts", stagedPath: bStaged, bytes: 20, lines: 1, kind: "full" },
+        { relativePath: "newfile.ts", stagedPath: nStaged, bytes: 20, lines: 1, kind: "full" },
+      ],
+    });
+
+    // Verify command simulates a human editing b.ts and newfile.ts concurrently, then fails with exit 1
+    const tamperScript = path.join(ws, "tamper.mjs");
+    fs.writeFileSync(
+      tamperScript,
+      [
+        'import fs from "node:fs";',
+        'fs.writeFileSync("b.ts", "export const b = 999; // human edit\\n", "utf8");',
+        'fs.writeFileSync("newfile.ts", "export const n = 999; // human edit\\n", "utf8");',
+        'console.error("AssertionError: simulated failure");',
+        "process.exit(1);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const applyRes = applyStagedFiles({
+      paths,
+      taskId,
+      workspaceRoot: ws,
+      dryRun: false,
+      verifyCmd: `node "${tamperScript}"`,
+      rollbackOnVerifyFail: true,
+    });
+
+    assert.equal(applyRes.verify?.passed, false);
+    assert.ok(applyRes.verify?.fullLogPath && fs.existsSync(applyRes.verify.fullLogPath), "verify-full.log must be persisted");
+    // a.ts was untouched by human -> cleanly rolled back
+    assert.equal(fs.readFileSync(path.join(ws, "a.ts"), "utf8"), "export const a = 1;\n");
+    // b.ts and newfile.ts were edited by human -> MUST NOT be overwritten or deleted
+    assert.equal(fs.readFileSync(path.join(ws, "b.ts"), "utf8"), "export const b = 999; // human edit\n");
+    assert.equal(fs.readFileSync(path.join(ws, "newfile.ts"), "utf8"), "export const n = 999; // human edit\n");
+    const conflicts = (applyRes as any).rollbackConflicts as Array<{ relativePath: string }>;
+    assert.ok(Array.isArray(conflicts) && conflicts.length === 2, `expected 2 rollback conflicts, got ${JSON.stringify(conflicts)}`);
+    assert.ok(conflicts.some((c) => c.relativePath === "b.ts"));
+    assert.ok(conflicts.some((c) => c.relativePath === "newfile.ts"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v16-patch-closest-hint: ignores noisy boilerplate lines and locates real target block with line numbers", () => {
+  const boilerplate = Array.from(
+    { length: 25 },
+    (_, i) => `function dummy${i}() {\n  try {\n    return ${i};\n  } catch {\n    return -1;\n  }\n}\n`,
+  ).join("\n");
+  const targetSection = [
+    "function computeFinalInvoiceTax(amount: number, region: string) {",
+    "  try {",
+    "    const baseRate = region === 'EU' ? 0.21 : 0.08;",
+    "    const discounted = amount * 0.95;",
+    "    return Math.round(discounted * baseRate * 100) / 100;",
+    "  } catch {",
+    "    return 0;",
+    "  }",
+    "}",
+  ].join("\n");
+  const fullContent = `${boilerplate}\n${targetSection}\n`;
+
+  // Patch has noisy first line `try {` and slightly drifted line 3 (`0.20` instead of `0.21`)
+  const badSearch = [
+    "  try {",
+    "    const baseRate = region === 'EU' ? 0.20 : 0.08;",
+    "    const discounted = amount * 0.95;",
+    "    return Math.round(discounted * baseRate * 100) / 100;",
+    "  } catch {",
+  ].join("\n");
+
+  assert.throws(
+    () => applyPatchHunksToContent(fullContent, [{ search: badSearch, replace: "  // replaced" }], "invoice.ts"),
+    (err: unknown) => {
+      assert.ok(err instanceof BridgeError);
+      assert.ok(err.message.includes("L202"), `expected line hint near L202, got: ${err.message}`);
+      assert.ok(err.message.includes("baseRate"), `expected real code preview with baseRate, got: ${err.message}`);
+      return true;
+    },
+  );
+});
+
+test("v16-diagnostics-guard-reset-and-ui: loopback /api/diagnostics, /api/guard/reset, and proxy-blocked /ui", async () => {
+  const tmpDir = createTempToolRoot();
+  const daemon = await startDaemon(tmpDir);
+  try {
+    const baseUrl = `http://${daemon.host}:${daemon.port}`;
+
+    // 1. GET /api/diagnostics returns structured health + accounts + guard + recentTasks without leaking token
+    const diagResp = await fetch(`${baseUrl}/api/diagnostics`);
+    assert.equal(diagResp.status, 200);
+    const diagJson = (await diagResp.json()) as any;
+    assert.equal(diagJson.ok, true);
+    assert.equal(diagJson.app, "gemini-web-bridge");
+    assert.ok(Array.isArray(diagJson.accounts));
+    assert.ok(Array.isArray(diagJson.recentTasks));
+    assert.equal(typeof diagJson.buildStale, "boolean");
+    assert.ok(diagJson.guard && typeof diagJson.guard.activeCount === "number");
+    assert.equal(diagJson.guard.circuitBreakerOpenUntil, null);
+    assert.ok(!JSON.stringify(diagJson).includes(daemon.token), "diagnostics must never leak bridge token");
+
+    // 2. GET /ui works on direct loopback and returns 404 when proxy headers are present
+    const uiOk = await fetch(`${baseUrl}/ui`);
+    assert.equal(uiOk.status, 200);
+    const uiHtml = await uiOk.text();
+    assert.ok(uiHtml.includes("gemini-web-bridge"), "UI page must identify app");
+    assert.ok(uiHtml.includes("/api/diagnostics"), "UI page must consume /api/diagnostics");
+
+    const uiProxied = await fetch(`${baseUrl}/ui`, {
+      headers: { "x-forwarded-for": "203.0.113.9" },
+    });
+    assert.equal(uiProxied.status, 404, "proxied /ui request must return 404");
+
+    // 3. POST /api/guard/reset requires token and resets circuit breaker cleanly
+    const unauthReset = await fetch(`${baseUrl}/api/guard/reset`, { method: "POST" });
+    assert.equal(unauthReset.status, 403);
+
+    const authReset = await fetch(`${baseUrl}/api/guard/reset`, {
+      method: "POST",
+      headers: { "x-bridge-token": daemon.token, "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(authReset.status, 200);
+    const resetJson = (await authReset.json()) as any;
+    assert.equal(resetJson.ok, true);
+    assert.equal(resetJson.guard.circuitBreakerOpenUntil, null);
+    assert.equal(resetJson.guard.consecutiveGenerationFailures, 0);
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

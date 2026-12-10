@@ -99,7 +99,10 @@ export interface TokenSaveGoalState {
   conversationId?: string;
   status: TokenSaveGoalStatus;
   baselineDir: string;
-  baselineFiles: Record<string, { existedBefore: boolean; backupPath?: string }>;
+  baselineFiles: Record<
+    string,
+    { existedBefore: boolean; backupPath?: string; lastAppliedSha256?: string }
+  >;
   rounds: TokenSaveGoalRoundRecord[];
   createdAt: string;
   updatedAt: string;
@@ -458,10 +461,17 @@ export interface TokenSaveDiffEntry {
   warnings: string[];
 }
 
+export interface TokenSaveRollbackConflict {
+  relativePath: string;
+  reason: string;
+  backupPath?: string;
+}
+
 export interface TokenSaveApplyResult {
   taskId: string;
   dryRun: boolean;
   rolledBack?: boolean;
+  rollbackConflicts?: TokenSaveRollbackConflict[];
   workspaceRoot: string;
   diffPatchPath?: string;
   backupDir?: string;
@@ -474,6 +484,11 @@ export interface TokenSaveApplyResult {
     exitCode: number;
     passed: boolean;
     outputTail: string;
+    timedOut?: boolean;
+    fullLogPath?: string;
+    venvPath?: string;
+    compacted?: boolean;
+    rawChars?: number;
   };
 }
 
