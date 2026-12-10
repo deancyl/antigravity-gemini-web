@@ -970,7 +970,7 @@ export async function main(): Promise<void> {
           ...res,
           status: "running",
           resume: `node cli.mjs tokensave-status --task-id ${taskId} --wait`,
-          hint: "任务仍在运行（非失败）：请结束本轮并用 schedule 定时唤醒后执行 resume，勿重跑 tokensave-run。",
+          hint: "任务仍在运行（非失败）：若预计总耗时超 4 分钟请结束本轮并用 schedule 唤醒后执行 resume；常规任务建议直接使用 --max-wait-sec 240 单次等待至完成。",
         };
       }
     }

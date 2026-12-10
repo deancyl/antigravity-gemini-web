@@ -4714,3 +4714,81 @@ test("v16-diagnostics-guard-reset-and-ui: loopback /api/diagnostics, /api/guard/
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v161-digest-hint-and-skill-sync: reportReadHint distinguishes short vs long reports, MCP chat wait >= 180s, and skills enforce CLI-first", () => {
+  const shortDigest = compactTokenSaveDigestForOutput({
+    taskId: "t-short",
+    mode: "chat",
+    taskType: "analyze",
+    accountId: "acc1",
+    model: "4 Neon",
+    conversationId: "c1",
+    conversationUrl: "https://gemini.google.com/app/c1",
+    savedReportPath: "/tmp/report.md",
+    reportLines: 102,
+    headings: [],
+    summaryPreview: "ok",
+    stagedFiles: [],
+    media: [],
+    audit: { passed: true, issues: [], checkedFiles: 0 },
+    tokenLedger: {
+      model: "4 Neon",
+      mode: "chat",
+      agyInputTokensSavedEst: 1000,
+      agyOutputTokensSavedEst: 500,
+      webTotalTokensEst: 1500,
+      netAgyTokensSavedEst: 1400,
+      agyControlTokensEst: 100,
+      basis: "web_side_only",
+    },
+    durationMs: 40_000,
+  } as any);
+  assert.equal((shortDigest as any).reportReadHint, "short_report_read_full");
+
+  const longDigest = compactTokenSaveDigestForOutput({
+    taskId: "t-long",
+    mode: "task",
+    taskType: "analyze",
+    accountId: "acc1",
+    model: "4 Neon",
+    conversationId: "c2",
+    conversationUrl: "https://gemini.google.com/app/c2",
+    savedReportPath: "/tmp/report-long.md",
+    reportLines: 320,
+    headings: [],
+    summaryPreview: "ok",
+    stagedFiles: [],
+    media: [],
+    audit: { passed: true, issues: [], checkedFiles: 0 },
+    tokenLedger: {
+      model: "4 Neon",
+      mode: "task",
+      agyInputTokensSavedEst: 5000,
+      agyOutputTokensSavedEst: 2500,
+      webTotalTokensEst: 7500,
+      netAgyTokensSavedEst: 7200,
+      agyControlTokensEst: 300,
+      basis: "web_side_only",
+    },
+    durationMs: 140_000,
+  } as any);
+  assert.equal((longDigest as any).reportReadHint, "use_tokensave_section");
+
+  const mcpSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "mcp-server.ts"), "utf8");
+  assert.ok(mcpSrc.includes("140000"), "MCP wait_ms default must stay safely below 180s transport timeout");
+
+  const cliSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "cli.ts"), "utf8");
+  assert.ok(cliSrc.includes("--max-wait-sec 240"), "CLI hint must guide single-wait --max-wait-sec 240");
+
+  const autoSkill = fs.readFileSync(
+    path.resolve(process.cwd(), "skills", "gemini-web-tokensave-auto", "SKILL.md"),
+    "utf8",
+  );
+  assert.ok(autoSkill.includes("cli.mjs") && autoSkill.includes("tokensave-run"), "auto skill must direct explicit Web requests to cli.mjs tokensave-run");
+
+  const mainSkill = fs.readFileSync(
+    path.resolve(process.cwd(), "skills", "gemini-web-tokensave", "SKILL.md"),
+    "utf8",
+  );
+  assert.ok(mainSkill.includes("short_report_read_full"), "main skill must reference short_report_read_full");
+});

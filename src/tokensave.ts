@@ -4356,6 +4356,7 @@ const TRANSIENT_GEMINI_CODE_SNIPPET_RE = /^gemini-code-\d+\.[a-z0-9]+$/i;
  * Strip empty shell fields from TokenSaveDigest for compact control-plane output without mutating stored data.
  */
 export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record<string, unknown> {
+  const shortReport = typeof digest.reportLines === "number" && digest.reportLines <= 180;
   const out: Record<string, unknown> = {
     taskId: digest.taskId,
     taskType: digest.taskType,
@@ -4373,6 +4374,7 @@ export function compactTokenSaveDigestForOutput(digest: TokenSaveDigest): Record
     ...(digest.headings.length > 0 ? { headings: digest.headings } : {}),
     reportChars: digest.reportChars,
     reportLines: digest.reportLines,
+    reportReadHint: shortReport ? "short_report_read_full" : "use_tokensave_section",
   };
 
   if (digest.bundle) {
