@@ -1,0 +1,98 @@
+# Changelog
+
+All notable changes to `gemini-web-bridge` (Antigravity Gemini Web Plugin) are documented in this file.
+
+## [1.6.1] - 2026-12-10
+
+### Added
+- **`reportReadHint` in TokenSave Digests** (`src/tokensave.ts`): `compactTokenSaveDigestForOutput` now emits `reportReadHint: "short_report_read_full"` when `reportLines <= 180` (and `"use_tokensave_section"` otherwise), preventing partial `read_file` truncation on concise reports.
+- **CLI-First & Single-Wait Execution Guidance** (`skills/gemini-web-tokensave-auto/SKILL.md`, `skills/gemini-web-tokensave/SKILL.md`, `src/cli.ts`):
+  - Explicitly prioritizes `cli.mjs` over lazy-loading `.json` MCP schemas when shell execution is available, and skips `tokensave-classify` when the user explicitly requests Gemini Web / a specific model.
+  - Guides standard `< 4 min` tasks to pass `--max-wait-sec 240` in a single background `run_command` instead of multi-turn `schedule` polling loops (preserving MCP's `140000ms` safety cap below the 180s transport timeout).
+
+### Verified
+- Added `v161-digest-hint-and-skill-sync` regression test (`npm run build && npm test`: `78/78 PASS`).
+
+---
+
+## [1.6.0] - 2026-12-10
+
+### Added
+- **Smart Verify Log Compaction & Full Log Persistence** (`src/tokensave.ts`, `src/types.ts`):
+  - Added `compactVerifyOutput` to preserve error/traceback context while bounding verify output size, persisting full raw output to `verify-full.log` (`verify.fullLogPath`) and tagging `ETIMEDOUT` (`verify.timedOut`).
+- **Workspace Virtualenv Injection** (`src/tokensave.ts`):
+  - Added `resolveWorkspaceVenvEnv` for `runVerifyCommand` (case-preserving `Path`/`PATH` prepend, `VIRTUAL_ENV` injection, `PYTHONHOME` cleanup) so local `.venv`/`venv` test suites run without manual activation.
+- **SHA-256 Rollback Drift Guard** (`src/tokensave.ts`, `src/tokensave-orchestrator.ts`):
+  - `restoreFromBackup` compares current file SHA-256 against `lastAppliedSha256` and preserves post-apply manual edits (`force: false` returns `rollbackConflicts` / `skippedConflicts`), while mid-write crash recovery uses `force: true`.
+- **Closest Patch Anchor Hint** (`src/tokensave.ts`):
+  - Added `findClosestPatchHint` (high-entropy anchor + normalized line-overlap scoring) for clearer diagnostics when `SEARCH/REPLACE` patch blocks fail to match.
+- **Loopback Diagnostics & Read-Only Dashboard** (`src/daemon.ts`, `src/daemon-client.ts`, `src/cli.ts`):
+  - Added `GET /api/diagnostics` and zero-build `GET /ui` dashboard (explicitly returning `404` on proxy headers `x-forwarded-for`, `forwarded`, `cf-connecting-ip`, `x-real-ip`, `via`).
+  - Added `POST /api/guard/reset` (`x-bridge-token` guarded) and enriched `cli.mjs doctor` + `cli.mjs guard-reset`.
+
+### Verified
+- Added 5 `v16-*` TDD tests (`npm run build && npm test`: `77/77 PASS`).
+
+---
+
+## [1.5.1] - 2026-12-08
+
+### Added
+- **Human-Paced Browser Interaction & Anti-Bot Hardening** (`src/gemini-engine.ts`, `src/chrome-manager.ts`, `src/execution-guard.ts`, `config/config.example.json`):
+  - Humanized typing/newline cadence, randomized trajectory pointer movement, and serial backoff / consecutive failure circuit-breaking for heavy media generation.
+- **Banner / Menu White-List & MIME-Safe Clipboard Extraction** (`src/gemini-engine.ts`, `config/selectors.json`):
+  - Scoped quota/error banner detection away from sidebar history navigation, added strict whitelist filtering for `Redo` -> `Try again` retries (excluding side-effect items such as model switching), and enforced `text/*` MIME filtering on clipboard reads.
+- **Shadow-Tab Media Recovery & Hybrid New-Chat Reuse** (`src/gemini-engine.ts`):
+  - Supports pre-request session snapshot & Shadow Tab harvesting when heavy async rendering stalls, plus bounded `New chat` reuse (`< 5` turns) before cold navigation reset.
+- **Cold/Hot State Pruning & Externalization** (`src/storage.ts`, `src/daemon.ts`, `src/types.ts`):
+  - Externalizes oversized responses (`> 2000` chars) to `response-full.txt` with on-demand hydration and startup history pruning.
+
+---
+
+## [1.5.0] - 2026-12-04
+
+### Added
+- **MCP In-Process Daemon Hosting & Clean Launchers** (`src/mcp-server.ts`, `src/daemon-client.ts`):
+  - Hosts the HTTP daemon in-process (`makeInProcessDaemonHost` / `hostDaemonIfAbsent`), removing legacy `wscript` / `schtasks` / `Win32_Process.Create` / `-ExecutionPolicy Bypass` heuristics.
+- **Restart Interrupted Task Auto-Recovery (`recovering`)** (`src/daemon.ts`, `src/cli.ts`):
+  - Automatically recovers interrupted `tokensave` tasks holding an active `conversationId`/`conversationUrl` at zero extra quota on daemon startup.
+- **Code-Level ROI Gates & `tokensave-roi`** (`src/tokensave-orchestrator.ts`, `src/tokensave.ts`, `src/cli.ts`):
+  - Routes interactive local UI/unit-test iterations to `native_agy`, adds Prompt-Cache TTL risk gating, and introduces `tokensave-roi` + `tokensave-brief`.
+
+### Verified
+- Standalone release tree build & tests (`63/63 PASS`).
+
+---
+
+## [1.4.3] - 2026-12-03
+
+### Fixed
+- Replaced PowerShell `-EncodedCommand` launcher paths with pure-ASCII VBS / file-based scripts and added `daemon --help` + single-instance reuse guard (`59/59 PASS`).
+
+---
+
+## [1.4.2] - 2026-12-03
+
+### Added
+- Red-zone subagent routing, CLI `apply` / path resolution fixes, harvest ledger restore, streaming grace, and lock visibility.
+
+---
+
+## [1.4.1] - 2026-12-03
+
+### Added
+- JIT classify constraint injection, slimmed `SKILL.md` templates, Chat high-thinking default, and refusal escalation.
+
+---
+
+## [1.4.0] - 2026-12-03
+
+### Added
+- Dual-clock liveness timeout, zero-quota `tokensave-harvest`, DOM download filtering, active-task shutdown guard, and 0-token citation audit.
+
+---
+
+## [1.3.0] - 2026-12-03
+
+### Added
+- Full **TokenSave 5-Mode Suite** (`tokensave-auto`, `tokensave-goal`, `tokensave`, `tokensave-mk1`, `tokensave-mk2`), 5 code-enforced safety iron gates, smart ZIP context packing, and Wiki documentation (`docs/wiki/`).
