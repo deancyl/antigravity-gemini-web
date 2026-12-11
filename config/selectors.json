@@ -169,10 +169,10 @@
     "button[data-test-id='confirm-button']"
   ],
   "responseContainers": [
-    "model-response",
     "message-content",
-    "[data-test-id='model-response']",
-    ".model-response-text"
+    ".model-response-text",
+    "model-response",
+    "[data-test-id='model-response']"
   ],
   "redoResponseButton": [
     "button[aria-label='Redo']",

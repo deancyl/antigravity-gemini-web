@@ -2,6 +2,27 @@
 
 All notable changes to `gemini-web-bridge` (Antigravity Gemini Web Plugin) are documented in this file.
 
+## [1.6.2] - 2026-12-11
+
+### Fixed
+- **Stalled Fallback Cold-Reset & Default-Model Guard** (`src/gemini-engine.ts`, `src/daemon.ts`, `src/types.ts`):
+  - Pending-response fallback (`Chat+Neon` -> `Task+Neon` -> `Chat+Auto`) now passes `forceNewChat: true` to reload a clean `/app` session instead of retrying on the stalled page, and enables `allowDefaultModelFallback: true` on the final `Chat+Auto` fallback.
+  - Deduplicated visible model names in `selectModelOnPage` (`Set<string>`) so `MODEL_NOT_FOUND` no longer repeats the model list multiple times, and added menu-open polling before enumerating items.
+- **`inspectCapabilities` Empty List Fallback** (`src/gemini-engine.ts`):
+  - Added menu polling + retry click on cold start and falls back to `lastModelList` (`modelsFromCache: true`) when live DOM enumeration yields zero models.
+- **CLI Failure Visibility** (`src/cli.ts`):
+  - `tokensave-run` now emits a compact `[tokensave] failed [<code>]: <message>` line to `stderr` on failure so host task wrappers never hide the root cause behind progress heartbeats.
+
+### Added
+- **Inner Response Container Priority** (`config/selectors.json`): Prioritized `message-content` and `.model-response-text` ahead of `model-response` to keep outer Task UI labels out of extracted text.
+- **Image Preview Readiness & Redaction Writeback Guard** (`src/gemini-engine.ts`, `src/tokensave.ts`):
+  - `hasAttachmentRendered` checks `img.complete && img.naturalWidth > 0` for uploaded image previews before sending.
+  - `auditStagedFiles` blocks newly introduced `[REDACTED...]` placeholders (`REDACTED_PLACEHOLDER_WRITEBACK`).
+- **Skill CLI Quick-Ref** (`skills/gemini-web-tokensave*/SKILL.md`): Added inline `cli.mjs` subcommand/flag quick-ref and reinforced honoring `native_agy` classification unless explicitly overridden.
+
+### Verified
+- Added 3 `v162-*` TDD tests (`npm run build && npm test`: `81/81 PASS`).
+
 ## [1.6.1] - 2026-12-10
 
 ### Added

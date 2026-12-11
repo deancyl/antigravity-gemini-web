@@ -1327,6 +1327,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
             m: InteractionMode,
             overrideModel?: string,
             overrideThinking?: ThinkingLevel,
+            extraAskOpts?: Partial<AskOptions>,
           ): Promise<AskResult> => {
             const defaults = resolveTokenSaveModelDefaults({
               actualMode: m,
@@ -1370,6 +1371,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
               timeoutMs: budget.timeoutMs,
               idleTimeoutMs: budget.idleTimeoutMs,
               onProgress: handleProgress,
+              ...extraAskOpts,
             });
           };
 
@@ -1398,7 +1400,7 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
                   reason: "chat_neon_pending_stall_escalated_to_task_neon",
                 };
                 actualMode = "task";
-                askResult = await runWithMode("task", "Deeper analysis", undefined);
+                askResult = await runWithMode("task", "Deeper analysis", undefined, { forceNewChat: true });
               } catch (taskErr) {
                 appendLog(
                   paths,
@@ -1411,7 +1413,10 @@ export async function startDaemon(rootDir?: string): Promise<RunningDaemon> {
                   reason: "chat_neon_pending_stall_fallback_to_chat_auto",
                 };
                 actualMode = "chat";
-                askResult = await runWithMode("chat", "Auto", undefined);
+                askResult = await runWithMode("chat", "Auto", undefined, {
+                  forceNewChat: true,
+                  allowDefaultModelFallback: true,
+                });
               }
             } else {
               const canFallback =

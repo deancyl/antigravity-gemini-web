@@ -541,6 +541,7 @@ export interface CapabilitySnapshot {
   authenticated: boolean;
   currentModel?: string;
   models: Array<{ name: string; description?: string; disabled?: boolean }>;
+  modelsFromCache?: boolean;
   availableModes: string[];
   gems: Array<{ name: string; url: string }>;
   checkedAt: string;
@@ -576,6 +577,8 @@ export interface AskOptions {
   allowParallel?: boolean;
   timeoutMs?: number;
   idleTimeoutMs?: number;
+  forceNewChat?: boolean;
+  allowDefaultModelFallback?: boolean;
   taskId?: string;
   onProgress?: (progress: TaskProgress) => void;
 }

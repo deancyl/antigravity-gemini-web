@@ -12,7 +12,7 @@ description: >-
 
 Use this skill for hard multi-step engineering problems (e.g., complex runtime bugs, cross-module regressions, game/rendering defects, or system debugging) where one shot is rarely enough and blind looping would burn tokens or break code.
 
-> `<plugin_root>` is 2 directories above this `SKILL.md` (`../../cli.mjs`). Never waste turns searching for `cli.js`.
+> `<plugin_root>` is 2 directories above this `SKILL.md` (`../../cli.mjs`). Never waste turns searching for `cli.js`. Quick-ref: `cli.mjs status` | `cli.mjs capabilities` | `cli.mjs tokensave-section --task-id <id> --heading "<kw>"` (never `--start/--end`).
 
 ## Five Code-Enforced Safety Iron Gates (Non-Negotiable)
 1. **Path & Whitelist Jail**: Always pass `--allowed-path "<subdir>"` when working in multi-tool workspaces. Writes outside `workspaceRoot`, outside `allowedPaths`, or to `.git/` / `.env*` / secrets are blocked in code.

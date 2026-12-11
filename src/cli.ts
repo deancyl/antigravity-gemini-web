@@ -987,6 +987,10 @@ export async function main(): Promise<void> {
 
     console.log(JSON.stringify(res, null, 2));
     if (res.ok === false || res.status === "failed" || res.status === "need_auth") {
+      const errObj = (res.error as Record<string, unknown> | undefined) ?? {};
+      const errCode = typeof errObj.code === "string" ? errObj.code : "ERROR";
+      const errMsg = typeof errObj.message === "string" ? errObj.message : "TokenSave task failed";
+      process.stderr.write(`[tokensave] failed [${errCode}]: ${errMsg}\n`);
       process.exitCode = 1;
     }
     return;

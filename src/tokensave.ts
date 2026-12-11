@@ -2934,6 +2934,15 @@ export function auditStagedFiles(
       }
     }
 
+    if (/\[REDACTED(?:_[A-Z0-9_]+)?\]/.test(content)) {
+      issues.push({
+        severity: "error",
+        code: "REDACTED_PLACEHOLDER_WRITEBACK",
+        file: sf.relativePath,
+        message: `检测到脱敏占位符 [REDACTED...]，禁止将脱敏占位符回写进源码: ${sf.relativePath}`,
+      });
+    }
+
     for (const pat of SECRET_CONTENT_PATTERNS) {
       if (pat.test(content)) {
         issues.push({

@@ -4792,3 +4792,60 @@ test("v161-digest-hint-and-skill-sync: reportReadHint distinguishes short vs lon
   );
   assert.ok(mainSkill.includes("short_report_read_full"), "main skill must reference short_report_read_full");
 });
+
+test("v162-audit-redacted-writeback: blocks newly introduced [REDACTED placeholders in staged files", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "v162-redacted-"));
+  const staged = path.join(dir, "sample.ts");
+  fs.writeFileSync(staged, 'export const apiKey = "[REDACTED_SECRET]";\n', "utf8");
+  const res = auditStagedFiles([
+    {
+      relativePath: "src/sample.ts",
+      stagedPath: staged,
+      kind: "file",
+      source: "markdown",
+      bytes: fs.statSync(staged).size,
+      lines: 1,
+    },
+  ]);
+  assert.equal(res.passed, false);
+  assert.ok(
+    res.issues.some((i) => i.code === "REDACTED_PLACEHOLDER_WRITEBACK" && i.severity === "error"),
+    "expected REDACTED_PLACEHOLDER_WRITEBACK error",
+  );
+});
+
+test("v162-selectors-and-skills-sync: inner responseContainers priority, CLI quick-ref, and v1.6.2 version", () => {
+  const selectors = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "config", "selectors.json"), "utf8"),
+  ) as { responseContainers: string[] };
+  const msgIdx = selectors.responseContainers.indexOf("message-content");
+  const modelRespIdx = selectors.responseContainers.indexOf("model-response");
+  assert.ok(msgIdx >= 0 && modelRespIdx >= 0 && msgIdx < modelRespIdx, "message-content must precede model-response");
+
+  const pluginJson = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "plugin.json"), "utf8"),
+  ) as { version: string };
+  assert.equal(pluginJson.version, "1.6.2");
+
+  const autoSkill = fs.readFileSync(
+    path.resolve(process.cwd(), "skills", "gemini-web-tokensave-auto", "SKILL.md"),
+    "utf8",
+  );
+  assert.ok(autoSkill.includes("cli.mjs status") && autoSkill.includes("cli.mjs capabilities"));
+  assert.ok(autoSkill.includes("native_agy"));
+});
+
+test("v162-engine-and-cli-hardening: model dedup, cache fallback, forceNewChat escalation, naturalWidth check, and stderr error summary", () => {
+  const engineSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "gemini-engine.ts"), "utf8");
+  assert.ok(engineSrc.includes("seenSet") || engineSrc.includes("new Set<string>"), "selectModelOnPage must deduplicate seenNames");
+  assert.ok(engineSrc.includes("modelsFromCache"), "inspectCapabilities must support cache fallback");
+  assert.ok(engineSrc.includes("naturalWidth"), "hasAttachmentRendered must verify image naturalWidth > 0");
+  assert.ok(engineSrc.includes("forceNewChat"), "ask must support forceNewChat");
+  assert.ok(engineSrc.includes("allowDefaultModelFallback"), "selectModelOnPage must support allowDefaultModelFallback");
+
+  const daemonSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "daemon.ts"), "utf8");
+  assert.ok(daemonSrc.includes("forceNewChat: true") && daemonSrc.includes("allowDefaultModelFallback: true"));
+
+  const cliSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "cli.ts"), "utf8");
+  assert.ok(cliSrc.includes("[tokensave] failed"), "cli must print compact failure line to stderr");
+});

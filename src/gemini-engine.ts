@@ -912,7 +912,11 @@ export class GeminiEngine {
           await sleep(250);
         }
         await picker.locator.click().catch(() => undefined);
-        await sleep(600);
+        let menuReady = await isAnyVisible(page, selectors.modelMenuItems, 1800);
+        if (!menuReady) {
+          await picker.locator.click().catch(() => undefined);
+          await isAnyVisible(page, selectors.modelMenuItems, 1200);
+        }
 
         for (const itemSel of selectors.modelMenuItems) {
           const items = page.locator(itemSel);
@@ -1017,6 +1021,19 @@ export class GeminiEngine {
         })
         .catch(() => null);
 
+      let modelsFromCache = false;
+      if (models.length === 0) {
+        const cachedModels = this.store.getSnapshot().accounts[session.accountId]?.lastModelList ?? [];
+        if (cachedModels.length > 0) {
+          for (const cachedName of cachedModels) {
+            if (cachedName && !models.some((m) => m.name === cachedName)) {
+              models.push({ name: cachedName, description: "(cached)" });
+            }
+          }
+          modelsFromCache = models.length > 0;
+        }
+      }
+
       const checkedAt = new Date().toISOString();
       const modesArray = Array.from(availableModes);
       const inferredTier = inferAccountTier(modesArray, models);
@@ -1041,6 +1058,7 @@ export class GeminiEngine {
         authenticated: true,
         currentModel,
         models,
+        ...(modelsFromCache ? { modelsFromCache: true } : {}),
         availableModes: modesArray,
         gems,
         checkedAt,
@@ -1085,9 +1103,18 @@ export class GeminiEngine {
     selectors: SelectorsConfig,
     requestedModel: string,
     taskId: string,
+    allowDefaultModelFallback = false,
   ): Promise<string> {
     const picker = await findFirstVisible(page, selectors.modelPickerButton, 8000);
     if (!picker) {
+      if (allowDefaultModelFallback && /^auto$/i.test(requestedModel.trim())) {
+        appendLog(
+          this.paths,
+          "WARN",
+          `Task ${taskId}: model picker missing on fallback; keeping page default Auto model`,
+        );
+        return "Auto";
+      }
       const diag = await this.captureDiagnostics(page, taskId, "model_picker_missing");
       throw new BridgeError("SELECTOR_FAILED", "未找到模型切换按钮（页面可能仍在水合加载或布局已更新）。", diag);
     }
@@ -1096,9 +1123,11 @@ export class GeminiEngine {
     const targetLower = requestedModel.trim().toLowerCase();
 
     await this.humanMoveAndClick(page, picker.locator);
-    await this.humanJitterSleep(420, 650);
+    await this.humanJitterSleep(320, 480);
+    await isAnyVisible(page, selectors.modelMenuItems, 1500);
 
     const seenNames: string[] = [];
+    const seenSet = new Set<string>();
     let exactMatch: { locator: Locator; name: string } | null = null;
     let partialMatch: { locator: Locator; name: string } | null = null;
 
@@ -1113,7 +1142,10 @@ export class GeminiEngine {
         const fullText = (await item.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
         if (!fullText) continue;
         const firstLine = fullText.split(/\s{2,}/)[0] || fullText;
-        seenNames.push(firstLine);
+        if (!seenSet.has(firstLine)) {
+          seenSet.add(firstLine);
+          seenNames.push(firstLine);
+        }
 
         const disabled =
           (await item.getAttribute("aria-disabled").catch(() => null)) === "true" ||
@@ -1472,6 +1504,24 @@ export class GeminiEngine {
             "button[aria-label*='移除']",
           ];
     if (await isAnyVisible(page, indicators, 250)) {
+      const hasImageUpload = expectedFileNames.some((n) => /\.(png|jpe?g|webp|gif)$/i.test(n));
+      if (hasImageUpload) {
+        const imageState = await page
+          .evaluate(() => {
+            const imgs = Array.from(
+              document.querySelectorAll(
+                "input-area-v2 img, uploader-file-preview img, file-preview img, xap-file-preview img",
+              ),
+            ) as HTMLImageElement[];
+            if (imgs.length === 0) return { hasImg: false, ready: true };
+            const ready = imgs.some((img) => img.complete && img.naturalWidth > 0);
+            return { hasImg: true, ready };
+          })
+          .catch(() => ({ hasImg: false, ready: true }));
+        if (imageState.hasImg && !imageState.ready) {
+          return false;
+        }
+      }
       return true;
     }
     if (expectedFileNames.length > 0) {
@@ -3373,7 +3423,7 @@ export class GeminiEngine {
       let targetUrl = buildConversationUrl(
         selectors.appUrl,
         this.config.language,
-        options.conversationId,
+        options.forceNewChat ? undefined : options.conversationId,
       );
 
       // Resolve Gem by URL or name if specified
@@ -3411,7 +3461,7 @@ export class GeminiEngine {
       }
 
       try {
-        await this.ensurePageLoaded(session, selectors, targetUrl, false);
+        await this.ensurePageLoaded(session, selectors, targetUrl, Boolean(options.forceNewChat));
         const page = session.page;
         await this.humanJitterSleep(450, 900);
 
@@ -3439,7 +3489,13 @@ export class GeminiEngine {
       }
       if (shouldSelectModel && options.model && options.model.trim()) {
         try {
-          activeModel = await this.selectModelOnPage(page, selectors, options.model, taskId);
+          activeModel = await this.selectModelOnPage(
+            page,
+            selectors,
+            options.model,
+            taskId,
+            Boolean(options.allowDefaultModelFallback),
+          );
         } catch (err) {
           // Graceful fallback for Free accounts that lack Deeper analysis / 4 Neon
           if (
