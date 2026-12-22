@@ -1,8 +1,8 @@
-﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.3.0
+﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.6.3
 
-An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, Pro-first smart routing, quota cooldown failover, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
+An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, configurable `pro_first` / `lowest_first` smart routing, quota cooldown failover, committed-media double-charge protection, loopback read-only `/ui` diagnostics, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
 
-> **Full Documentation & Wiki**: See [docs/wiki/Home.md](./docs/wiki/Home.md) (ready for GitHub Wiki) for detailed TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
+> **Full Documentation, Wiki & Changelog**: See [CHANGELOG.md](./CHANGELOG.md) (plain-Chinese + technical details through `v1.6.3`) and [docs/wiki/Home.md](./docs/wiki/Home.md) for TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
 
 ---
 
@@ -40,20 +40,21 @@ After installation, Antigravity automatically discovers `~/.gemini/config/plugin
 
 ---
 
-## Key Engineering Highlights (v1.3.0)
+## Key Engineering Highlights (v1.6.3)
 
 - **Five Code-Enforced Safety Iron Gates**:
   1. **Path & Whitelist Jail**: `allowedPaths` directory whitelist + hard block on `.git/`, `.env*`, keys, and secrets.
-  2. **Anti-Truncation & Anti-Test-Tampering**: Blocks `>50%` suspicious deletions (`SUSPICIOUS_DELETION`) and net reduction of test/assertion counts (`TEST_TAMPERING`).
+  2. **Anti-Truncation, Anti-Redaction & Anti-Test-Tampering**: Blocks `>50%` suspicious deletions (`SUSPICIOUS_DELETION`), newly written `[REDACTED...]` placeholders (`REDACTED_PLACEHOLDER_WRITEBACK`), and net reduction of test/assertion counts (`TEST_TAMPERING`).
   3. **Destructive Command Blocklist**: `verify_cmd` rejects `git push`, `git reset --hard`, `git clean -f`, `rm -rf /`, `Remove-Item -Recurse -Force`, `reg`, `shutdown`, and `iex`.
-  4. **Round-0 Baseline Snapshot & Auto-Rollback**: Every `goal` run snapshots original files before first mutation and rolls back cleanly on verification failure or circuit-breaker halt.
+  4. **Round-0 Baseline Snapshot & SHA-256 Rollback Guard**: Snapshots original files before mutation, auto-injects workspace `.venv`/`venv` for verification, compacts logs while saving `verify-full.log`, and skips concurrently edited files during rollback (`rollbackConflicts`).
   5. **Objective Exit Gate**: Refuses verbal completion claims without real `verifyExitCode === 0` or `visualQaP0Count === 0`.
-- **Smart Context Packing & Multimodal Alignment**:
-  - `pack_zip: "auto"` automatically packs `>=8` code files or `>180KB` into a clean `context-codebase.zip` (preserving directory trees without 512KB truncation) and deduplicates unchanged files via SHA-256 on multi-turn continuation.
-  - Supports both `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` (with trailing-whitespace-tolerant unique matching) and standard Unified Diff (`@@`) patches, plus static syntax checks for `.ts/.tsx`, `.js/.mjs/.cjs`, `.py`, `.ps1`, `.json`, and `.yaml/.yml`.
-  - Enforces Gemini Web's real **10-file per prompt** cap (native `.png/.jpg/.webp/.pdf/.docx/.doc/.xlsx/.xls/.pptx/.csv/.rtf/.zip`) with dynamic upload-settle timeouts and ZIP-bomb protection.
-- **Isolated Multi-Account Chrome Profiles & Anti-Abuse Guardrails**:
-  - Clean login window (`gemini_web_login_account`) + silent `--headless=new` execution, Pro-first routing, per-`(account, mode)` quota cooldown failover, `StateStore.mutate` fault isolation, and 7-day automatic output TTL pruning.
+- **Smart Context Packing, CLI-First Execution & ROI Gates**:
+  - `pack_zip: "auto"` packs `>=8` code files or `>180KB` into `context-codebase.zip` with SHA-256 continuation deduplication, plus `reportReadHint` (`short_report_read_full` for `<=180`-line reports) and CLI-first `--max-wait-sec 240` single-wait execution.
+  - Supports `SEARCH/REPLACE` (with `findClosestPatchHint` on miss) and Unified Diff (`@@`) patches, static syntax checks (`.ts/.tsx`, `.js/.mjs/.cjs`, `.py`, `.ps1`, `.json`, `.yaml/.yml`), and Gemini Web's 10-file multimodal cap with image `naturalWidth > 0` readiness checks.
+  - Includes `tokensave-roi` honest AGY-side token accounting, `tokensave-harvest` zero-quota recovery, `tokensave-brief` subagent onboarding, and inner-container (`message-content` / `.model-response-text`) DOM extraction priority.
+- **Compliant Multi-Account Chrome Profiles, `lowest_first` Routing & Diagnostics**:
+  - Clean login window + minimized real-browser execution (`windowMode: "minimized"`), human-paced interaction, in-page `Redo → Try again` whitelist guard, and Shadow-Tab recovery.
+  - Supports `pro_first` (default) and opt-in `lowest_first` tier-conservation routing (`free → plus → unknown → pro → ultra` for `chat+Auto`/`image`), `Helium`/`Carbon`/`Hydrogen` alignment, committed media failover guard (`generationCommitted`) preventing double-charged retries, per-`(account, mode)` quota cooldowns, MCP in-process daemon hosting, loopback `GET /api/diagnostics` + `GET /ui`, and read-only `complianceAndPrivacyTips` (zero private gRPC endpoints, zero automated account-setting edits or DOM chat deletion).
 
 ---
 

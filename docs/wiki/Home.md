@@ -1,6 +1,8 @@
-# Antigravity Gemini Web Plugin Wiki (`v1.3.0`)
+# Antigravity Gemini Web Plugin Wiki (`v1.6.3`)
 
 Welcome to the documentation hub for **Antigravity Gemini Web Bridge** — a local-first MCP server, 6-skill suite, and zero-search CLI shim that connects Antigravity to **Gemini Web (`gemini.google.com`)** using your own Chrome/Edge browser.
+
+> Latest release highlights (`v1.6.3`, including committed media double-charge guard, `Helium`/`Carbon` alignment, opt-in `lowest_first` routing, loopback `/ui` diagnostics, CLI-first zero-polling waits, and read-only compliance tips): see **[CHANGELOG.md](../../CHANGELOG.md)**.
 
 ## Documentation Map
 
