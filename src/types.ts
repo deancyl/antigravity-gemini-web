@@ -107,8 +107,8 @@ export interface TokenSaveGoalState {
   createdAt: string;
   updatedAt: string;
 }
-export type RoutingPolicy = "pro_first" | "free_first";
-export type AccountTier = "pro" | "free" | "unknown";
+export type RoutingPolicy = "pro_first" | "free_first" | "lowest_first";
+export type AccountTier = "ultra" | "pro" | "plus" | "free" | "unknown";
 
 export type BridgeErrorCode =
   | "NEED_AUTH"

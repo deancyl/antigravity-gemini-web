@@ -183,6 +183,11 @@ function renderStatusUiHtml(bridgeToken: string): string {
   <h2>最近任务（最多 10 条）</h2>
   <table><thead><tr><th>Task ID</th><th>类型</th><th>账号</th><th>状态</th><th>耗时</th></tr></thead><tbody id="tasks"></tbody></table>
 </div>
+<p class="muted" style="margin:16px 0 0;font-size:12px;">
+  合规提示：本项目仅通过本机浏览器官方界面工作，不修改账号设置、不自动删除历史对话。请自行前往
+  <a href="https://myactivity.google.com/product/gemini" target="_blank" rel="noopener noreferrer" style="color:#6ea8fe;">Google Gemini 活动记录</a>
+  管理历史记录与官方自动删除周期，并建议在官方设置中关闭个人记忆以减少跨项目串味。
+</p>
 <script>
 const TOKEN = ${escapedToken};
 const $ = (id) => document.getElementById(id);

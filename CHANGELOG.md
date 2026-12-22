@@ -2,6 +2,23 @@
 
 All notable changes to `gemini-web-bridge` (Antigravity Gemini Web Plugin) are documented in this file.
 
+## [1.6.3] - 2026-12-22
+
+### Added
+- **Committed Media Generation Failover Guard** (`src/gemini-engine.ts`):
+  - Added `shouldFailoverOnGenerationError` and `generationCommitted` metadata so `image` / `video` failures after a real `/app/<id>` conversation exists (or `missing_media_after_ready`) never cross-account retry and double-spend media quota — surfacing a zero-quota `tokensave-harvest` hint instead.
+  - Marked `missing_media_after_ready` as `retryable: false` and expanded `MEDIA_QUOTA_OR_CAPACITY_RE` for `try again tomorrow`, `resets tomorrow`, `明天再试`, and `今日.*上限` / `(视频|图片)生成.*上限`.
+- **`Helium` / `Carbon` / `Hydrogen` Model Alignment** (`config/selectors.json`, `src/gemini-engine.ts`, `src/account-router.ts`):
+  - Added `Helium` to `modelPickerButton` and `inferAccountTier`.
+  - Extended `resolveEffectiveModelForMode` with ordered `modelCandidates` (`["Everyday help", "Helium", "Hydrogen", "Auto"]`) for `video` mode and broadened graceful `MODEL_NOT_FOUND` fallback to `/deeper analysis|neon|carbon|helium|hydrogen/i`.
+- **Opt-In `lowest_first` Tier-Conservation Routing** (`src/types.ts`, `src/account-router.ts`):
+  - Extended `RoutingPolicy` with `"lowest_first"` (default remains `"pro_first"`) and `AccountTier` with `"ultra"` and `"plus"`. Under `lowest_first`, `chat+Auto` / `image` route `free -> plus -> unknown -> pro -> ultra`, while `task` / `video` / `deep_research` / `canvas` and explicit non-Auto models route `ultra -> pro -> plus -> unknown -> free`.
+- **Read-Only Compliance & Privacy Hygiene Hints** (`src/cli.ts`, `src/daemon.ts`):
+  - Added read-only `complianceAndPrivacyTips` in `cli.mjs doctor` and a matching official Google Activity link in `GET /ui`. Strictly zero private gRPC endpoints, zero automated account-setting mutations, and zero automatic DOM chat deletion (preserving `tokensave-goal` reuse and `tokensave-harvest` recovery).
+
+### Verified
+- Added 4 `v163-*` TDD tests (`npm run build && npm test`: `85/85 PASS`).
+
 ## [1.6.2] - 2026-12-11
 
 ### Fixed

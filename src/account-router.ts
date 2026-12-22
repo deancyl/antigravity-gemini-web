@@ -32,7 +32,7 @@ export function inferAccountTier(
   models: Array<{ name: string; description?: string }>,
 ): AccountTier {
   const advancedModels = models.filter((m) =>
-    /hydrogen|neon|carbon|pro|thinking|deeper|everyday/i.test(`${m.name} ${m.description ?? ""}`),
+    /helium|hydrogen|neon|carbon|pro|thinking|deeper|everyday/i.test(`${m.name} ${m.description ?? ""}`),
   );
   if (advancedModels.length > 0) {
     const hasUnlocked = advancedModels.some(
@@ -113,9 +113,9 @@ function accountSupportsRequest(
 function tierRank(tier: AccountTier | undefined, preferPro: boolean): number {
   const t = tier ?? "unknown";
   if (preferPro) {
-    return t === "pro" ? 0 : t === "unknown" ? 1 : 2;
+    return t === "ultra" ? 0 : t === "pro" ? 1 : t === "plus" ? 2 : t === "unknown" ? 3 : 4;
   }
-  return t === "free" ? 0 : t === "unknown" ? 1 : 2;
+  return t === "free" ? 0 : t === "plus" ? 1 : t === "unknown" ? 2 : t === "pro" ? 3 : 4;
 }
 
 /**
@@ -206,7 +206,8 @@ export function resolveAccountCandidates(
   const needsPro =
     PRO_ONLY_MODES.has(req.mode) ||
     Boolean(req.model && req.model.trim() && !/^auto$/i.test(req.model.trim()));
-  const preferPro = config.routingPolicy !== "free_first" || needsPro;
+  const preferLowest = config.routingPolicy === "free_first" || config.routingPolicy === "lowest_first";
+  const preferPro = !preferLowest || needsPro;
   const defaultId = state.defaultAccount || config.defaultAccount;
   const busy = req.allowParallel ? req.busyAccounts : undefined;
 

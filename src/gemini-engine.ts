@@ -42,7 +42,7 @@ export function isTransientCodeSnippetDownloadName(filename: string): boolean {
 }
 
 const MEDIA_QUOTA_OR_CAPACITY_RE =
-  /reached your.*limit|usage limit|daily limit|image generation limit|video generation limit|unusually high traffic|full capacity|try again later|已达上限|额度已用完|达到.*上限|繁忙|稍后再试/i;
+  /reached your.*limit|usage limit|daily limit|image generation limit|video generation limit|unusually high traffic|full capacity|try again (?:later|tomorrow)|resets? tomorrow|已达上限|额度已用完|达到.*上限|今日.*上限|(?:视频|图片)生成.*上限|繁忙|稍后再试|明天再试/i;
 const MEDIA_TRANSIENT_SERVICE_ERROR_RE =
   /sorry,\s*something went wrong|seem to be encountering an error|encountered an error doing what you asked|having a hard time fulfilling your request|please try your request again|could you try again|can i try something else/i;
 const MEDIA_MODE_SLIP_RE =
@@ -96,9 +96,9 @@ export function classifyMediaOutcome(params: {
   if (isVideoWaitingForMediaText(text)) {
     return {
       kind: "missing_media_after_ready",
-      retryable: true,
+      retryable: false,
       shouldCooldown: false,
-      reason: "页面已显示视频就绪占位，但未捕获或下载到视频文件。",
+      reason: "页面已显示视频就绪占位，但未捕获或下载到视频文件（请优先使用 tokensave-harvest 零额度回收或人工确认）。",
     };
   }
   if (MEDIA_TRANSIENT_SERVICE_ERROR_RE.test(text)) {
@@ -133,12 +133,40 @@ export function classifyMediaOutcome(params: {
   };
 }
 
+export function shouldFailoverOnGenerationError(err: unknown, mode: InteractionMode): boolean {
+  if (!(err instanceof BridgeError) || err.code !== "GENERATION_FAILED") {
+    return false;
+  }
+  if (err.details?.retryable !== true) {
+    return false;
+  }
+  if (err.details?.generationCommitted === true) {
+    return false;
+  }
+  const failureKind = typeof err.details?.failureKind === "string" ? err.details.failureKind : "";
+  if (failureKind === "missing_media_after_ready") {
+    return false;
+  }
+  if (mode === "image" || mode === "video") {
+    const isExplicitUncommittedFailure =
+      failureKind === "explicit_error" ||
+      failureKind === "transient_service_error" ||
+      failureKind === "mode_not_activated";
+    const convUrl = typeof err.details?.conversationUrl === "string" ? err.details.conversationUrl : "";
+    const convId = typeof err.details?.conversationId === "string" ? err.details.conversationId : "";
+    if (!isExplicitUncommittedFailure && (convId.trim() || (convUrl && hasRealConversationIdInUrl(convUrl)))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function resolveEffectiveModelForMode(params: {
   mode: InteractionMode;
   requestedModel?: string;
   currentVisibleModel?: string;
   isContinuedConversation?: boolean;
-}): { modelToSelect?: string; autoSwitchedFrom?: string } {
+}): { modelToSelect?: string; modelCandidates?: string[]; autoSwitchedFrom?: string } {
   if (params.requestedModel && params.requestedModel.trim()) {
     return { modelToSelect: params.requestedModel.trim() };
   }
@@ -152,6 +180,7 @@ export function resolveEffectiveModelForMode(params: {
   ) {
     return {
       modelToSelect: "Everyday help",
+      modelCandidates: ["Everyday help", "Helium", "Hydrogen", "Auto"],
       autoSwitchedFrom: params.currentVisibleModel,
     };
   }
@@ -3386,7 +3415,7 @@ export class GeminiEngine {
               },
             );
           }
-          if (!route.lockedReason && transientFailovers < 1 && candidates[idx + 1]) {
+          if (!route.lockedReason && shouldFailoverOnGenerationError(err, mode) && transientFailovers < 1 && candidates[idx + 1]) {
             const nextAccount = candidates[idx + 1];
             const backoffMs = Math.max(0, this.config.generationFailureBackoffMs ?? 15000);
             transientFailovers += 1;
@@ -3501,7 +3530,7 @@ export class GeminiEngine {
           if (
             err instanceof BridgeError &&
             err.code === "MODEL_NOT_FOUND" &&
-            /deeper analysis|neon/i.test(options.model)
+            /deeper analysis|neon|carbon|helium|hydrogen/i.test(options.model)
           ) {
             appendLog(
               this.paths,
@@ -3528,18 +3557,21 @@ export class GeminiEngine {
           isContinuedConversation: Boolean(options.conversationId),
         });
         if (autoSwitch.modelToSelect) {
-          try {
-            activeModel = await this.selectModelOnPage(page, selectors, autoSwitch.modelToSelect, taskId);
-            appendLog(
-              this.paths,
-              "INFO",
-              `Task ${taskId}: account='${accountId}' sticky model='${autoSwitch.autoSwitchedFrom}' auto-switched to '${activeModel}' for mode=${mode}`,
-            );
-          } catch {
+          const candidatesToTry =
+            autoSwitch.modelCandidates && autoSwitch.modelCandidates.length > 0
+              ? autoSwitch.modelCandidates
+              : [autoSwitch.modelToSelect, "Auto"];
+          for (const candidateModel of candidatesToTry) {
             try {
-              activeModel = await this.selectModelOnPage(page, selectors, "Auto", taskId);
+              activeModel = await this.selectModelOnPage(page, selectors, candidateModel, taskId);
+              appendLog(
+                this.paths,
+                "INFO",
+                `Task ${taskId}: account='${accountId}' sticky model='${autoSwitch.autoSwitchedFrom}' auto-switched to '${activeModel}' for mode=${mode}`,
+              );
+              break;
             } catch {
-              // Keep current model if neither Everyday help nor Auto could be selected
+              // Try next compatible fallback model candidate
             }
           }
         }
@@ -3692,15 +3724,23 @@ export class GeminiEngine {
         );
       }
       if (mediaOutcome.kind !== "ok") {
+        const generationCommitted = Boolean(
+          hasRealConversationIdInUrl(finalUrl) || mediaOutcome.kind === "missing_media_after_ready",
+        );
+        const harvestHint =
+          generationCommitted && conversationId
+            ? `（会话已提交，已阻止跨号重发防重扣；可先执行 tokensave-harvest --conversation-id ${conversationId} 或在浏览器核查）`
+            : "";
         throw new BridgeError(
           "GENERATION_FAILED",
-          `账号 '${session.accountId}' 在 ${mode} 模式未产出有效媒体文件（${mediaOutcome.kind}）：${mediaOutcome.reason || text.slice(0, 200)}`,
+          `账号 '${session.accountId}' 在 ${mode} 模式未产出有效媒体文件（${mediaOutcome.kind}）：${mediaOutcome.reason || text.slice(0, 200)}${harvestHint}`,
           {
             accountId: session.accountId,
             mode,
             modelActive: activeModel,
             failureKind: mediaOutcome.kind,
-            retryable: mediaOutcome.retryable,
+            retryable: generationCommitted ? false : mediaOutcome.retryable,
+            generationCommitted,
             conversationId,
             conversationUrl: finalUrl,
             responseSnippet: text.slice(0, 240),

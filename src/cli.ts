@@ -816,6 +816,15 @@ export async function main(): Promise<void> {
             windowMode: config.windowMode,
             language: config.language,
             defaultAccount: config.defaultAccount,
+            routingPolicy: config.routingPolicy,
+          },
+          complianceAndPrivacyTips: {
+            historyTip:
+              "Google 上游对关闭 Gemini 活动记录或临时对话可能强制回退 Auto；请仅在官方页面 https://myactivity.google.com/product/gemini 自行管理记录与官方自动删除周期。",
+            memoryTip:
+              "建议在 Gemini 官方设置中手动关闭个人记忆/个性化指令，减少跨项目代码审阅串味。",
+            accountTip:
+              "请遵守 Google 服务条款，必要时为自动化工作流使用专用隔离浏览器配置。",
           },
           selectorsAppUrl: selectors.appUrl,
         },

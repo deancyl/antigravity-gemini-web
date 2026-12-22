@@ -25,10 +25,13 @@ import {
 import { ExecutionGuard } from "../src/execution-guard.js";
 import {
   buildConversationUrl,
+  classifyMediaOutcome,
   evaluateLivenessTimeout,
   extractConversationIdFromUrl,
   isTransientCodeSnippetDownloadName,
+  resolveEffectiveModelForMode,
   sanitizeDomFallbackText,
+  shouldFailoverOnGenerationError,
   shouldSkipModelSelectionOnContinuedTask,
 } from "../src/gemini-engine.js";
 import { findAvailablePort } from "../src/port-utils.js";
@@ -3776,7 +3779,7 @@ test("basic-capabilities-fix: media failure detection, video model guard, idle t
     mediaCount: 0,
   });
   assert.equal(missingVidRes.kind, "missing_media_after_ready");
-  assert.equal(missingVidRes.retryable, true);
+  assert.equal(missingVidRes.retryable, false);
 
   // 2. Video sticky Neon model guard
   assert.deepEqual(
@@ -3786,7 +3789,11 @@ test("basic-capabilities-fix: media failure detection, video model guard, idle t
       currentVisibleModel: "Neon High",
       isContinuedConversation: false,
     }),
-    { modelToSelect: "Everyday help", autoSwitchedFrom: "Neon High" },
+    {
+      modelToSelect: "Everyday help",
+      modelCandidates: ["Everyday help", "Helium", "Hydrogen", "Auto"],
+      autoSwitchedFrom: "Neon High",
+    },
   );
   assert.deepEqual(
     engineMod.resolveEffectiveModelForMode({
@@ -4825,7 +4832,7 @@ test("v162-selectors-and-skills-sync: inner responseContainers priority, CLI qui
   const pluginJson = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), "plugin.json"), "utf8"),
   ) as { version: string };
-  assert.equal(pluginJson.version, "1.6.2");
+  assert.ok(/^1\.6\.\d+$/.test(pluginJson.version) && Number(pluginJson.version.split(".")[2]) >= 2, `expected >=1.6.2, got ${pluginJson.version}`);
 
   const autoSkill = fs.readFileSync(
     path.resolve(process.cwd(), "skills", "gemini-web-tokensave-auto", "SKILL.md"),
@@ -4848,4 +4855,188 @@ test("v162-engine-and-cli-hardening: model dedup, cache fallback, forceNewChat e
 
   const cliSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "cli.ts"), "utf8");
   assert.ok(cliSrc.includes("[tokensave] failed"), "cli must print compact failure line to stderr");
+});
+
+test("v163-media-committed-no-failover: prevents double-charging committed media tasks and detects daily quota phrases", () => {
+  const ready = classifyMediaOutcome({
+    mode: "video",
+    text: "Your video is ready 0:00 / 0:08",
+    mediaCount: 0,
+  });
+  assert.equal(ready.kind, "missing_media_after_ready");
+  assert.equal(ready.retryable, false);
+
+  const qEn = classifyMediaOutcome({
+    mode: "video",
+    text: "You reached your video limit. Please try again tomorrow.",
+    mediaCount: 0,
+  });
+  assert.equal(qEn.kind, "quota_exceeded");
+  assert.equal(qEn.shouldCooldown, true);
+
+  const qZh = classifyMediaOutcome({
+    mode: "image",
+    text: "今日图片生成上限已满，请明天再试。",
+    mediaCount: 0,
+  });
+  assert.equal(qZh.kind, "quota_exceeded");
+  assert.equal(qZh.shouldCooldown, true);
+
+  assert.equal(
+    shouldFailoverOnGenerationError(
+      new BridgeError("GENERATION_FAILED", "failed", { retryable: true, generationCommitted: true }),
+      "video",
+    ),
+    false,
+  );
+  assert.equal(
+    shouldFailoverOnGenerationError(
+      new BridgeError("GENERATION_FAILED", "failed", {
+        retryable: true,
+        conversationUrl: "https://gemini.google.com/app/abc123def456",
+      }),
+      "image",
+    ),
+    false,
+  );
+  assert.equal(
+    shouldFailoverOnGenerationError(
+      new BridgeError("GENERATION_FAILED", "Sorry, something went wrong.", {
+        retryable: true,
+        failureKind: "explicit_error",
+        conversationUrl: "https://gemini.google.com/app/fail1",
+      }),
+      "video",
+    ),
+    true,
+  );
+  assert.equal(
+    shouldFailoverOnGenerationError(
+      new BridgeError("GENERATION_FAILED", "failed", { retryable: true }),
+      "video",
+    ),
+    true,
+  );
+  assert.equal(
+    shouldFailoverOnGenerationError(
+      new BridgeError("GENERATION_FAILED", "failed", { retryable: false }),
+      "video",
+    ),
+    false,
+  );
+});
+
+test("v163-helium-carbon-and-selectors: recognizes Helium in selectors, tier inference, and video fallback candidates", () => {
+  const selectors = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "config", "selectors.json"), "utf8"),
+  ) as { modelPickerButton: string[] };
+  assert.ok(
+    selectors.modelPickerButton.some((s) => /Helium/i.test(s)),
+    "modelPickerButton must include Helium",
+  );
+
+  assert.equal(
+    inferAccountTier(["chat"], [{ name: "Everyday help", description: "4 Helium" }]),
+    "pro",
+  );
+  assert.equal(
+    inferAccountTier(["chat"], [{ name: "4 Helium", description: "需升级订阅" }]),
+    "free",
+  );
+
+  const resolved = resolveEffectiveModelForMode({
+    mode: "video",
+    currentVisibleModel: "Deeper analysis 4 Neon",
+  });
+  assert.equal(resolved.modelToSelect, "Everyday help");
+  assert.ok(
+    Array.isArray(resolved.modelCandidates) &&
+      resolved.modelCandidates.includes("Helium") &&
+      resolved.modelCandidates.includes("Auto"),
+    "video fallback must include Helium and Auto candidates",
+  );
+
+  const engineSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "gemini-engine.ts"), "utf8");
+  assert.ok(
+    /deeper analysis\|neon\|carbon\|helium\|hydrogen/i.test(engineSrc),
+    "graceful MODEL_NOT_FOUND fallback must cover carbon/helium/hydrogen",
+  );
+});
+
+test("v163-lowest-first-routing: conserves paid tiers for auto/image while preserving pro_first default", () => {
+  const baseState = {
+    version: 1,
+    defaultAccount: "acc_pro",
+    conversations: {},
+    tasks: {},
+    accounts: {
+      acc_ultra: { id: "acc_ultra", profileDir: "/u", createdAt: "2026-01-01T00:00:00Z", tier: "ultra" as const, lastAvailableModes: ["chat", "task", "image", "video"] },
+      acc_pro: { id: "acc_pro", profileDir: "/p", createdAt: "2026-01-01T00:00:00Z", tier: "pro" as const, lastAvailableModes: ["chat", "task", "image", "video"] },
+      acc_plus: { id: "acc_plus", profileDir: "/pl", createdAt: "2026-01-01T00:00:00Z", tier: "plus" as const, lastAvailableModes: ["chat", "image"] },
+      acc_unk: { id: "acc_unk", profileDir: "/uk", createdAt: "2026-01-01T00:00:00Z", tier: "unknown" as const, lastAvailableModes: ["chat", "image"] },
+      acc_free: { id: "acc_free", profileDir: "/f", createdAt: "2026-01-01T00:00:00Z", tier: "free" as const, lastAvailableModes: ["chat", "image"] },
+    },
+  };
+
+  // lowest_first on chat+Auto: free -> plus -> unknown -> pro -> ultra
+  const lowChat = resolveAccountCandidates(
+    baseState,
+    { defaultAccount: "acc_pro", routingPolicy: "lowest_first" },
+    { mode: "chat", model: "Auto" },
+  );
+  assert.deepEqual(lowChat.candidates, ["acc_free", "acc_plus", "acc_unk", "acc_pro", "acc_ultra"]);
+
+  // lowest_first on image (no paid model): free -> plus -> unknown -> pro -> ultra
+  const lowImg = resolveAccountCandidates(
+    baseState,
+    { defaultAccount: "acc_pro", routingPolicy: "lowest_first" },
+    { mode: "image" },
+  );
+  assert.deepEqual(lowImg.candidates, ["acc_free", "acc_plus", "acc_unk", "acc_pro", "acc_ultra"]);
+
+  // lowest_first on task (Pro-only mode): ultra -> pro -> plus -> unknown (free filtered out; legacy non-free snapshots kept as tail fallback)
+  const lowTask = resolveAccountCandidates(
+    baseState,
+    { defaultAccount: "acc_pro", routingPolicy: "lowest_first" },
+    { mode: "task" },
+  );
+  assert.deepEqual(lowTask.candidates, ["acc_ultra", "acc_pro", "acc_plus", "acc_unk"]);
+
+  // lowest_first on explicit 4 Neon model: ultra -> pro -> plus -> unknown
+  const lowNeon = resolveAccountCandidates(
+    baseState,
+    { defaultAccount: "acc_pro", routingPolicy: "lowest_first" },
+    { mode: "chat", model: "4 Neon" },
+  );
+  assert.deepEqual(lowNeon.candidates, ["acc_ultra", "acc_pro", "acc_plus", "acc_unk"]);
+
+  // pro_first default preserves paid-first order
+  const proDefault = resolveAccountCandidates(
+    baseState,
+    { defaultAccount: "acc_pro", routingPolicy: "pro_first" },
+    { mode: "chat", model: "Auto" },
+  );
+  assert.deepEqual(proDefault.candidates, ["acc_ultra", "acc_pro", "acc_plus", "acc_unk", "acc_free"]);
+});
+
+test("v163-doctor-compliance-tips-and-version: read-only compliance hints, v1.6.3 bump, and zero private gRPC endpoints", () => {
+  const pluginJson = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "plugin.json"), "utf8"),
+  ) as { version: string };
+  assert.equal(pluginJson.version, "1.6.3");
+
+  const cliSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "cli.ts"), "utf8");
+  assert.ok(cliSrc.includes("complianceAndPrivacyTips"), "doctor must expose complianceAndPrivacyTips");
+  assert.ok(cliSrc.includes("myactivity.google.com/product/gemini"), "doctor must link official Google activity page");
+
+  const daemonSrc = fs.readFileSync(path.resolve(process.cwd(), "src", "daemon.ts"), "utf8");
+  assert.ok(daemonSrc.includes("myactivity.google.com/product/gemini"), "/ui must include official activity link");
+
+  const srcDir = path.resolve(process.cwd(), "src");
+  for (const f of fs.readdirSync(srcDir)) {
+    if (!f.endsWith(".ts")) continue;
+    const text = fs.readFileSync(path.join(srcDir, f), "utf8");
+    assert.ok(!text.includes("robinfrontend-pa"), `source file ${f} must not touch private gRPC endpoint`);
+    assert.ok(!text.includes("DeleteConversation"), `source file ${f} must not invoke private DeleteConversation RPC`);
+  }
 });

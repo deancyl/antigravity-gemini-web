@@ -44,7 +44,7 @@
     "button[aria-label*='Open mode picker' i]",
     "button[aria-label*='mode picker' i]",
     "bard-mode-switcher button",
-    "button[aria-haspopup='menu']:has-text(/Auto|Gemini|Flash|Pro|Thinking|Hydrogen|Neon|Carbon/i)",
+    "button[aria-haspopup='menu']:has-text(/Auto|Gemini|Flash|Pro|Thinking|Hydrogen|Helium|Neon|Carbon/i)",
     "button[aria-label*='model' i]",
     "button[aria-label*='模型']"
   ],
