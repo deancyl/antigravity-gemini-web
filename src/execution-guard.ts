@@ -1,8 +1,5 @@
+import { sleep } from "./storage.js";
 import { BridgeConfig, BridgeError, InteractionMode } from "./types.js";
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 export function isHeavyMediaMode(mode?: InteractionMode): boolean {
   return mode === "image" || mode === "video";

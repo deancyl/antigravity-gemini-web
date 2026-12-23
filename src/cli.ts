@@ -4,8 +4,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectBrowserExecutable } from "./browser-finder.js";
 import { DaemonClient } from "./daemon-client.js";
-import { buildPaths, loadConfig, loadSelectors, readTextUtf8Sig, StateStore, writeJsonAtomic } from "./storage.js";
-import { buildTranscriptHandoff, writeTextAtomic } from "./tokensave.js";
+import {
+  buildPaths,
+  loadConfig,
+  loadSelectors,
+  readTextUtf8Sig,
+  sleep,
+  StateStore,
+  withFileLock,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from "./storage.js";
+import { buildTranscriptHandoff } from "./tokensave.js";
 import {
   classifyTokenSaveSuite,
   computeTokenSaveRoi,
@@ -76,10 +86,6 @@ export function buildTokensaveBrief(args: string[]): string {
     `   ${cli} tokensave-roi --task-id <id> --conversation-id <本子代理会话ID>`,
     "5. 交付：只回报 3~5 条要点 + verify 退出码 + ROI，不要粘贴报告全文。",
   ].join("\n");
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function resolveCliPath(raw: string, baseDir?: string): string {
@@ -935,8 +941,11 @@ export async function main(): Promise<void> {
         );
         lastHeartbeatAt = Date.now();
       }
+      const backoffMs = [3_000, 5_000, 8_000, 8_000, 12_000];
+      let pollAttempt = 0;
       while (Date.now() < pollDeadline) {
-        await sleep(8_000);
+        await sleep(backoffMs[Math.min(pollAttempt, backoffMs.length - 1)]);
+        pollAttempt += 1;
         const poll = await client.request<Record<string, unknown>>(
           "GET",
           `/api/tasks/${encodeURIComponent(taskId)}?compact=true`,
@@ -988,9 +997,11 @@ export async function main(): Promise<void> {
       const ts = res.tokenSave as Record<string, unknown> | undefined;
       const convId = typeof ts?.conversationId === "string" ? ts.conversationId.trim() : "";
       if (convId) {
-        const sessions = loadProjectSessions(projectSessionsPath);
-        sessions[projectKey] = { conversationId: convId, updatedAt: new Date().toISOString() };
-        writeJsonAtomic(projectSessionsPath, sessions);
+        withFileLock(`${projectSessionsPath}.lock`, () => {
+          const sessions = loadProjectSessions(projectSessionsPath);
+          sessions[projectKey] = { conversationId: convId, updatedAt: new Date().toISOString() };
+          writeJsonAtomic(projectSessionsPath, sessions);
+        });
       }
     }
 
@@ -1273,6 +1284,8 @@ export async function main(): Promise<void> {
     if (opts.wait && res.ok !== false) {
       const deadline = startedAtMs + opts.maxWaitSec * 1000;
       let lastHeartbeatAt = 0;
+      const backoffMs = [3_000, 5_000, 8_000, 8_000, 12_000];
+      let pollAttempt = 0;
       while (Date.now() < deadline) {
         const task = res.task as Record<string, unknown> | undefined;
         const st = typeof task?.status === "string" ? task.status : "";
@@ -1284,7 +1297,8 @@ export async function main(): Promise<void> {
           );
           lastHeartbeatAt = Date.now();
         }
-        await sleep(8_000);
+        await sleep(backoffMs[Math.min(pollAttempt, backoffMs.length - 1)]);
+        pollAttempt += 1;
         res = await client.request<Record<string, unknown>>(
           "GET",
           `/api/tasks/${encodeURIComponent(opts.taskId)}?compact=true`,

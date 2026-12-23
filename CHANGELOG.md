@@ -4,6 +4,46 @@
 
 ---
 
+## [1.7.0] - 2026-12-24
+
+> **一句话总结**：完成全面只读自查后的 **P0 / P1 / P2** 体系化加固与模块化重构——补齐 Windows 原子写盘锁重试与孤儿 `.tmp` 扫尾、跨进程文件锁、全量 `fetch` 超时、安全铁闸与 `git diff` 内容脱敏、Daemon 异步非阻塞验证、版本与描述对齐、日志轮转与状态瘦身，并将 4 个超长巨型单文件按职责无损拆分为清晰子模块（**91/91 测试全绿**）。
+
+### 1. 原子写盘锁重试、孤儿临时文件扫尾与跨进程防撞（P0）
+- **大白话**：以前 Windows 偶尔占用文件（比如杀毒扫描或同时读写）时，落盘直接报错且留下 `.tmp` 垃圾文件（历史排查就发现过 739 KB 的 `state.json.*.tmp` 残留）；多终端同时更新项目会话映射还可能互相覆盖。现在写入失败会自动退避重试、真失败也会把临时文件清掉，Daemon 启动时自动扫尾 `data/` 顶层过期 `.tmp`（绝不进 `profiles/`），并发更新会话映射加了文件锁，媒体下载也不再用固定 `.tmp` 文件名抢写。
+- **技术细节**：
+  - `src/storage.ts`：统一导出 `sleep`、`writeBufferAtomic`、`writeTextAtomic`、`writeJsonAtomic`、`sweepOrphanTmpFiles`、`withFileLock`；`renameWithRetrySync` 针对 `EPERM`/`EBUSY`/`EACCES` 退避重试（`20/50/100/200ms`，零 CPU 自旋）并在最终失败时 `unlinkSync(tmpPath)`；`withFileLock` 支持检测僵死 PID 并自动摘除陈旧锁。
+  - `src/tokensave.ts` 复用并重导出 `storage.ts` 原子写原语；`src/engine/media-extract.ts` 的 `saveBuffer` 改用 `writeBufferAtomic`；`src/daemon.ts` 启动时调用 `sweepOrphanTmpFiles(paths.dataDir)`（非递归）；`src/cli.ts` 更新 `project-sessions.json` 全程持有 `withFileLock`；`src/execution-guard.ts` 与 `src/daemon-client.ts` 统一复用 `sleep`。
+
+### 2. 全量 `fetch()` 超时 + 安全边界补强（P0）
+- **大白话**：以前部分内部网络请求和浏览器内图片下载没设超时，遇到 CDN 卡住或服务端挂起会死等占用账号锁；同时 `verify_cmd` 黑名单漏掉了 `rm -rf .` 这类相对路径，`git diff` 也只跳过敏感文件名而没查普通代码里意外写死的密钥。现在全补上了硬超时、高危命令拦截和普通源码行内凭据自动打码。
+- **技术细节**：
+  - `AbortController` 超时补齐：`recoverInterruptedTasks`（`180s`）、`DaemonClient.health()`（`5s`）、`DaemonClient.shutdownIfRunning()`（`10s` / `drain` 动态超时）、浏览器内 `fetchFromBrowser`（`blob:/data:` `15s`、`https://` `45s`）。
+  - `src/tokensave/verify-audit.ts`：`assertSafeVerifyCommand` 扩展拦截相对路径 `rm -rf .`/`./`/`..`/`*`、`Set-Content`/`Out-File`/`Add-Content` 及含破坏性文件/进程载荷的 `node -e` / `python -c`（保留合法 `npm test` / `pytest` / `tsc` / `py -3 -c`）。
+  - `src/tokensave/shared.ts` 与 `src/tokensave/handoff-diff.ts`：新增 `redactSecretLines()` 并接入 `buildGitDiffBundle`，对保留的 diff 与 untracked 文件内容自动替换私钥块为 `[REDACTED_PRIVATE_KEY]`、替换 `sk-`/`AIza`/`ghp_`/`gho_`/`AKIA`/`xox*` 与常见密钥赋值为 `[REDACTED_SECRET]`，并在 Bundle 头部标明脱敏处数（与 `REDACTED_PLACEHOLDER_WRITEBACK` 形成闭环）。
+
+### 3. Daemon 非阻塞异步执行 + 契约对齐 + 日志/状态瘦身（P1）
+- **大白话**：以前合入代码跑 `verify_cmd`（最长 60 秒）或清理无窗口 Chrome 时，会同步卡死整个 Daemon，期间健康探活超时会被误判“挂了”。现在全改异步不卡主循环（超时还会连子进程树一起收掉）。顺便统一了版本号（之前 `package.json` 和 MCP 还停在 `1.0.0`），把“默认等待 90s”的过期说明改回实际的 `140s`，加上日志 14 天/50MB 自动清理、终态任务冗余字段瘦身、CLI 轮询渐进退避，并补齐了工具独立 `.gitignore`。
+- **技术细节**：
+  - `src/tokensave/verify-audit.ts` / `patch-apply.ts`：新增 `runVerifyCommandAsync`（Windows 超时 `taskkill /PID /T /F`）与 `applyStagedFilesAsync`，`src/routes/tokensave.ts` 切换异步调用；`src/chrome-manager.ts` 的 `cleanupWindowlessProfileProcesses` 改为异步 `execFile`（stdin 传参），并给 `CLIPBOARD_HOOK_SCRIPT` 增加 `__GEMINI_BRIDGE_CLIPBOARD_ERRORS__` 诊断记录。
+  - 版本与描述 SSOT：`package.json`（已剥离 UTF-8 BOM）与 `plugin.json` 统一升至 `1.7.0`；`src/mcp-server.ts` 新增 `readServerVersion()` 读取 `plugin.json`，修正 `gemini_web_tokensave_run` 顶层描述 `90s → 140s`。
+  - 运维卫生：`src/storage.ts` 新增 `pruneLogs(14, 50)` 并在 `pruneHistory` 清理终态任务冗余 `savedTokenSaveMeta`；`src/daemon.ts` 补 `pruneHistory` 异常 `WARN` 日志与 `403` 早退 `req.resume()`；`src/cli.ts` 轮询改为 `[3s, 5s, 8s, 8s, 12s]` 退避；新增工具级 `.gitignore`，父工作区 `.gitignore` 补齐 `*.tmp` 与 `*.corrupted.*`。
+
+### 4. 四大巨型单文件 AST 无损拆分（P2，零破坏兼容）
+- **大白话**：原来 4 个核心文件都涨到了 2,300～5,000 行，改一个小地方牵一发动全身、AI 读起来也费额度。现在按职责用 AST 脚本精准拆成清晰的小模块，原来的入口文件保留重导出门面，所有外部调用完全兼容。
+- **技术细节**：
+  - `tests/core.test.ts`（5,042 行）→ `tests/storage-and-router.test.ts`（650 行）、`tests/engine.test.ts`（1,063 行）、`tests/daemon-and-cli.test.ts`（909 行）、`tests/tokensave.test.ts`（2,926 行）。
+  - `src/tokensave.ts`（4,484 行）→ 门面（1,624 行）+ `src/tokensave/{shared,zip-utils,handoff-diff,verify-audit,patch-apply}.ts`（397 / 361 / 537 / 829 / 1,222 行）。
+  - `src/daemon.ts`（2,314 行）→ 核心（948 行）+ `src/routes/{types,accounts,tasks,tokensave}.ts`（58 / 214 / 378 / 1,116 行）。
+  - `src/gemini-engine.ts`（4,212 行）→ 主干（2,560 行）+ `src/engine/{pure-rules,media-extract,page-interactions}.ts`（617 / 416 / 770 行）。
+  - 顺带根治拆分后暴露的测试端口竞态：`v16-diagnostics-guard-reset-and-ui` 改为独立随机 `daemonPort` 并消费 `403`/`404` 响应体，消除 undici keep-alive 死 socket `ECONNRESET`。
+
+### 验证与清理结果
+- `npm run build`：**0 错误**；`npm test`：**91/91 PASS**（`fail: 0`, `13.79s`）。
+- 独立暂存树 `scripts/sanitize-check.mjs`：**0 violations**（测试内私钥样串改为拼接形式避免误报）。
+- 本机清理孤儿 `data/state.json.42236.c2c293f3.tmp`（739.18 KB）与 17 个已过期历史 `data/goals/` 快照（释放 4.87 MB），`data/profiles/` 登录态零触碰。
+
+---
+
 ## [1.6.3] - 2026-12-22
 
 > **一句话总结**：重点修好生图/生视频“卡住切号扣双倍额度”的隐患，补齐 Google 最新 `Helium`/`Carbon` 模型识别，新增可选的“先花免费号再花付费号”省额路由，并加上纯本地只读合规提示（**零逆向、零私调接口、零自动改账号设置、零自动删对话**）。

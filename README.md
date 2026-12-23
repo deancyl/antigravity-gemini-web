@@ -1,8 +1,8 @@
-﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.6.3
+﻿# Antigravity Gemini Web Plugin (`gemini-web`) — v1.7.0
 
-An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, configurable `pro_first` / `lowest_first` smart routing, quota cooldown failover, committed-media double-charge protection, loopback read-only `/ui` diagnostics, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
+An Antigravity plugin (MCP Server + 6 Skills + Zero-Search CLI Shim) that lets Antigravity use **Gemini Web (`gemini.google.com`)** capabilities directly via your own real installed Chrome browser — featuring isolated multi-account profiles, configurable `pro_first` / `lowest_first` smart routing, quota cooldown failover, committed-media double-charge protection, Windows-hardened atomic writes & non-blocking async verification, loopback read-only `/ui` diagnostics, and the full **TokenSave 5-Mode Suite** (`/gemini-web-tokensave-auto`, `/gemini-web-tokensave-goal`, `/gemini-web-tokensave`, `/gemini-web-tokensave-mk1`, `/gemini-web-tokensave-mk2`).
 
-> **Full Documentation, Wiki & Changelog**: See [CHANGELOG.md](./CHANGELOG.md) (plain-Chinese + technical details through `v1.6.3`) and [docs/wiki/Home.md](./docs/wiki/Home.md) for TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
+> **Full Documentation, Wiki & Changelog**: See [CHANGELOG.md](./CHANGELOG.md) (plain-Chinese + technical details through `v1.7.0`) and [docs/wiki/Home.md](./docs/wiki/Home.md) for TokenSave routing matrices, Dual-Brain Goal convergence guides, and Safety Iron Gates.
 
 ---
 
@@ -40,7 +40,12 @@ After installation, Antigravity automatically discovers `~/.gemini/config/plugin
 
 ---
 
-## Key Engineering Highlights (v1.6.3)
+## Key Engineering Highlights (v1.7.0)
+
+- **Reliability, Security & Modular Architecture (`v1.7.0`)**:
+  - Windows lock-safe atomic writes (`EPERM`/`EBUSY`/`EACCES` retry + tmp cleanup), top-level orphan `.tmp` startup sweeping, cross-process `withFileLock` for `project-sessions.json`, and full `AbortController` timeouts across daemon, client, and in-page fetches.
+  - Non-blocking async `applyStagedFilesAsync` / `runVerifyCommandAsync` (with Windows `taskkill /T /F` timeout cleanup) and async `cleanupWindowlessProfileProcesses`, automatic `pruneLogs(14d, 50MB)`, and terminal-task `savedTokenSaveMeta` slimming.
+  - Inline secret & private-key redaction inside `buildGitDiffBundle`, hardened `assertSafeVerifyCommand` (relative `rm -rf`, `Set-Content`/`Out-File`, destructive inline scripts), unified version SSOT (`1.7.0` read from `plugin.json`), and clean modular splits across `src/tokensave/*`, `src/routes/*`, `src/engine/*`, and `tests/*.test.ts` (**91/91 PASS**).
 
 - **Five Code-Enforced Safety Iron Gates**:
   1. **Path & Whitelist Jail**: `allowedPaths` directory whitelist + hard block on `.git/`, `.env*`, keys, and secrets.

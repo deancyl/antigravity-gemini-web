@@ -95,21 +95,177 @@ export function readTextUtf8Sig(filePath: string): string {
   return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
 }
 
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function renameWithRetrySync(tmpPath: string, targetPath: string): void {
+  const delays = [20, 50, 100, 200];
+  try {
+    for (let i = 0; i <= delays.length; i += 1) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (!code || !RETRYABLE_RENAME_CODES.has(code) || i === delays.length) {
+          throw err;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[i]);
+      }
+    }
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore if tmp already removed
+    }
+    throw err;
+  }
+}
+
 /**
- * Atomic file write: write temp file -> flush -> rename/replace.
+ * Atomic buffer write: write temp file -> flush -> retry rename (Win32 lock-safe) -> cleanup tmp on fail.
  */
-export function writeJsonAtomic(filePath: string, data: unknown): void {
+export function writeBufferAtomic(filePath: string, data: Buffer): void {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  const payload = JSON.stringify(data, null, 2) + "\n";
   const fd = fs.openSync(tmpPath, "w", 0o600);
   try {
-    fs.writeFileSync(fd, payload, "utf8");
+    fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore secondary close error
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore if already removed
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, filePath);
+  fs.closeSync(fd);
+  renameWithRetrySync(tmpPath, filePath);
+}
+
+/**
+ * Atomic UTF-8 text write: write temp file -> flush -> retry rename -> cleanup tmp on fail.
+ */
+export function writeTextAtomic(filePath: string, content: string): void {
+  writeBufferAtomic(filePath, Buffer.from(content, "utf8"));
+}
+
+/**
+ * Atomic JSON write: write temp file -> flush -> retry rename -> cleanup tmp on fail.
+ */
+export function writeJsonAtomic(filePath: string, data: unknown): void {
+  writeTextAtomic(filePath, JSON.stringify(data, null, 2) + "\n");
+}
+
+/**
+ * Sweep orphaned *.tmp files directly inside dirPath (non-recursive: never enters profiles/ or subdirs).
+ */
+export function sweepOrphanTmpFiles(dirPath: string, maxAgeMs = 3_600_000): number {
+  if (!fs.existsSync(dirPath)) return 0;
+  const now = Date.now();
+  let removed = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.tmp$/i.test(entry.name)) continue;
+    const fullPath = path.join(dirPath, entry.name);
+    try {
+      const st = fs.statSync(fullPath);
+      if (now - st.mtimeMs >= maxAgeMs) {
+        fs.unlinkSync(fullPath);
+        removed += 1;
+      }
+    } catch {
+      // ignore transient or locked file
+    }
+  }
+  return removed;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+/**
+ * Cross-process advisory lock file helper for small JSON read-modify-write files.
+ */
+export function withFileLock<T>(
+  lockPath: string,
+  fn: () => T,
+  options?: { timeoutMs?: number; staleMs?: number },
+): T {
+  const timeoutMs = Math.max(200, options?.timeoutMs ?? 5000);
+  const staleMs = Math.max(1000, options?.staleMs ?? 30_000);
+  ensureDir(path.dirname(lockPath));
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        let holderDead = false;
+        try {
+          const meta = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
+          if (typeof meta.pid === "number" && meta.pid !== process.pid && !isPidAlive(meta.pid)) {
+            holderDead = true;
+          }
+        } catch {
+          // ignore unreadable lock metadata; fall back to staleMs age check
+        }
+        if (holderDead || Date.now() - st.mtimeMs >= staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // lock vanished between open and stat; retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new BridgeError("TIMEOUT", `获取文件锁超时: ${lockPath}`);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore if already removed
+    }
+  }
 }
 
 /**
@@ -232,16 +388,7 @@ export function resolveOutputDir(paths: BridgePaths, taskId: string): string {
 }
 
 function writeTextAtomicSafe(filePath: string, content: string): void {
-  ensureDir(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  const fd = fs.openSync(tmpPath, "w", 0o600);
-  try {
-    fs.writeFileSync(fd, content, "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmpPath, filePath);
+  writeTextAtomic(filePath, content);
 }
 
 /**
@@ -369,6 +516,49 @@ export function createEmptyState(defaultAccount = "default"): PersistedState {
   };
 }
 
+export function pruneLogs(logsDir: string, retentionDays = 14, maxTotalMb = 50): number {
+  if (!fs.existsSync(logsDir)) return 0;
+  const now = Date.now();
+  const maxAgeMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+  const maxBytes = Math.max(1, maxTotalMb) * 1024 * 1024;
+  let removed = 0;
+  const files: Array<{ fullPath: string; mtimeMs: number; size: number }> = [];
+  try {
+    for (const entry of fs.readdirSync(logsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^bridge-.*\.log$/i.test(entry.name)) continue;
+      const fullPath = path.join(logsDir, entry.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (now - st.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        } else {
+          files.push({ fullPath, mtimeMs: st.mtimeMs, size: st.size });
+        }
+      } catch {
+        // ignore transient or locked log file
+      }
+    }
+  } catch {
+    return removed;
+  }
+  let totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+  if (totalBytes > maxBytes) {
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const f of files) {
+      if (totalBytes <= maxBytes) break;
+      try {
+        fs.unlinkSync(f.fullPath);
+        totalBytes -= f.size;
+        removed += 1;
+      } catch {
+        // ignore locked file
+      }
+    }
+  }
+  return removed;
+}
+
 export class StateStore {
   private readonly paths: BridgePaths;
   private state: PersistedState;
@@ -420,10 +610,13 @@ export class StateStore {
     maxFinishedTasks?: number;
     outputRetentionDays?: number;
     maxInlineTextChars?: number;
+    logRetentionDays?: number;
+    maxLogTotalMb?: number;
   }): Promise<{
     prunedTasks: number;
     prunedOutputDirs: number;
     externalizedTasks: number;
+    prunedLogs: number;
   }> {
     const maxFinished = Math.max(20, options?.maxFinishedTasks ?? 200);
     const retentionMs = Math.max(1, options?.outputRetentionDays ?? 7) * 24 * 60 * 60 * 1000;
@@ -444,6 +637,10 @@ export class StateStore {
       }
       for (const t of Object.values(draft.tasks)) {
         if (t.status !== "completed" && t.status !== "failed" && t.status !== "need_auth") continue;
+        // Release redundant savedTokenSaveMeta on terminal tasks to keep state.json compact
+        if ("savedTokenSaveMeta" in t && t.savedTokenSaveMeta !== undefined) {
+          delete t.savedTokenSaveMeta;
+        }
         if (!t.result || t.result.fullTextPath || typeof t.result.text !== "string") continue;
         if (t.result.text.length > maxInline) {
           try {
@@ -480,7 +677,12 @@ export class StateStore {
         }
       }
     }
-    return { prunedTasks, prunedOutputDirs, externalizedTasks };
+    const prunedLogs = pruneLogs(
+      this.paths.logsDir,
+      options?.logRetentionDays ?? 14,
+      options?.maxLogTotalMb ?? 50,
+    );
+    return { prunedTasks, prunedOutputDirs, externalizedTasks, prunedLogs };
   }
 
   async ensureAccount(rawAccountId: string, label?: string): Promise<AccountRecord> {

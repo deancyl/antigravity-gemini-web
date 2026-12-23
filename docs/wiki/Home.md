@@ -1,8 +1,8 @@
-# Antigravity Gemini Web Plugin Wiki (`v1.6.3`)
+# Antigravity Gemini Web Plugin Wiki (`v1.7.0`)
 
 Welcome to the documentation hub for **Antigravity Gemini Web Bridge** — a local-first MCP server, 6-skill suite, and zero-search CLI shim that connects Antigravity to **Gemini Web (`gemini.google.com`)** using your own Chrome/Edge browser.
 
-> Latest release highlights (`v1.6.3`, including committed media double-charge guard, `Helium`/`Carbon` alignment, opt-in `lowest_first` routing, loopback `/ui` diagnostics, CLI-first zero-polling waits, and read-only compliance tips): see **[CHANGELOG.md](../../CHANGELOG.md)**.
+> Latest release highlights (`v1.7.0`, including Windows lock-safe atomic writes & orphan `.tmp` sweeping, cross-process file lock, full `fetch` timeouts, inline git-diff secret redaction, async non-blocking verification, log rotation, version SSOT, and modular splits of `tokensave` / `daemon` / `gemini-engine` / tests): see **[CHANGELOG.md](../../CHANGELOG.md)**.
 
 ## Documentation Map
 

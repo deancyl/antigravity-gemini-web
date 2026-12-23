@@ -1,7 +1,23 @@
+import fs from "node:fs";
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DaemonClient } from "./daemon-client.js";
+import { readTextUtf8Sig, resolveDefaultRootDir } from "./storage.js";
+
+function readServerVersion(rootDir?: string): string {
+  try {
+    const pluginPath = path.join(rootDir ?? resolveDefaultRootDir(), "plugin.json");
+    const parsed = JSON.parse(readTextUtf8Sig(pluginPath)) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // fall back to hardcoded release version
+  }
+  return "1.7.0";
+}
 
 function formatResult(payload: unknown): { content: Array<{ type: "text"; text: string }>; isError?: boolean } {
   const isError =
@@ -19,7 +35,7 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
   const client = new DaemonClient(rootDir, makeInProcessDaemonHost(rootDir));
   const server = new McpServer({
     name: "gemini-web-bridge",
-    version: "1.0.0",
+    version: readServerVersion(rootDir),
   });
 
   server.tool(
@@ -312,7 +328,7 @@ export function createGeminiWebMcpServer(rootDir?: string): McpServer {
 
   server.tool(
     "gemini_web_tokensave_run",
-    "省 Token 外包执行器（/gemini-web-tokensave 核心工具）：由本地守护进程零 AGY Token 打包脱敏 context_paths 上传至 Gemini 网页端（按任务类型自动路由至 Task / Chat / Deep Research 模式），将完整长文/代码原子落盘并执行机械质检，仅向 AGY 回传精简摘要、目录行号、落盘路径与真实净省 Token 账本。默认混合等待 90s（中短任务 1 次直出，超长任务自动转后台不超时）。",
+    "省 Token 外包执行器（/gemini-web-tokensave 核心工具）：由本地守护进程零 AGY Token 打包脱敏 context_paths 上传至 Gemini 网页端（按任务类型自动路由至 Task / Chat / Deep Research 模式），将完整长文/代码原子落盘并执行机械质检，仅向 AGY 回传精简摘要、目录行号、落盘路径与真实净省 Token 账本。默认混合等待 140s（中短任务 1 次直出，超长任务自动转后台不超时）。",
     {
       goal: z.string().min(1).describe("简洁明确的任务目标与要求"),
       task_type: z

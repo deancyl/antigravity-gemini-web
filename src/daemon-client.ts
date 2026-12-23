@@ -2,11 +2,21 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPaths, loadConfig, StateStore } from "./storage.js";
+import { buildPaths, loadConfig, sleep, StateStore } from "./storage.js";
 import { BridgeError, DaemonInfo } from "./types.js";
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...(init ?? {}), signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class DaemonClient {
@@ -158,7 +168,7 @@ export class DaemonClient {
 
   async health(): Promise<Record<string, unknown>> {
     const info = await this.ensureDaemonRunning();
-    const resp = await fetch(`http://${info.host}:${info.port}/api/health`);
+    const resp = await fetchWithTimeout(`http://${info.host}:${info.port}/api/health`, undefined, 5000);
     return (await resp.json()) as Record<string, unknown>;
   }
 
@@ -198,18 +208,26 @@ export class DaemonClient {
     const info = await this.getRunningDaemon();
     if (!info) return { stopped: false };
     try {
-      const resp = await fetch(`http://${info.host}:${info.port}/api/shutdown`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-bridge-token": info.token,
+      const timeoutMs =
+        options?.drain === true
+          ? Math.max(15_000, (options.drainTimeoutMs ?? 30_000) + 5_000)
+          : 10_000;
+      const resp = await fetchWithTimeout(
+        `http://${info.host}:${info.port}/api/shutdown`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-bridge-token": info.token,
+          },
+          body: JSON.stringify({
+            force: options?.force === true,
+            drain: options?.drain === true,
+            ...(options?.drainTimeoutMs ? { drainTimeoutMs: options.drainTimeoutMs } : {}),
+          }),
         },
-        body: JSON.stringify({
-          force: options?.force === true,
-          drain: options?.drain === true,
-          ...(options?.drainTimeoutMs ? { drainTimeoutMs: options.drainTimeoutMs } : {}),
-        }),
-      });
+        timeoutMs,
+      );
       const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
       if (resp.status === 409 || data.ok === false) {
         return {

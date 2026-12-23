@@ -1,4 +1,4 @@
-import { ChildProcess, execFileSync, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +19,16 @@ const CLIPBOARD_HOOK_SCRIPT = `
   window.__GEMINI_BRIDGE_CLIPBOARD_HOOKED__ = true;
   window.__GEMINI_BRIDGE_CLIPBOARD__ = null;
   window.__GEMINI_BRIDGE_CLIPBOARD_TS__ = 0;
+  window.__GEMINI_BRIDGE_CLIPBOARD_ERRORS__ = [];
+
+  const recordErr = (scope, err) => {
+    try {
+      const list = window.__GEMINI_BRIDGE_CLIPBOARD_ERRORS__;
+      if (Array.isArray(list) && list.length < 20) {
+        list.push(scope + ':' + (err && err.message ? err.message : String(err)));
+      }
+    } catch {}
+  };
 
   const capture = (text) => {
     if (typeof text === 'string') {
@@ -64,7 +74,7 @@ const CLIPBOARD_HOOK_SCRIPT = `
                 }
               }
             }
-          } catch {}
+          } catch (err) { recordErr('write', err); }
           if (window.__GEMINI_BRIDGE_INTERCEPT_ACTIVE__) {
             return;
           }
@@ -257,10 +267,10 @@ export class ChromeManager {
    * the user closed the login window. Only clean up processes strictly scoped to this
    * exact profileDir when ZERO visible windows remain for that profile.
    */
-  private cleanupWindowlessProfileProcesses(profileDir: string): {
+  private async cleanupWindowlessProfileProcesses(profileDir: string): Promise<{
     hadVisibleWindow: boolean;
     cleanedCount: number;
-  } {
+  }> {
     if (process.platform !== "win32") {
       return { hadVisibleWindow: false, cleanedCount: 0 };
     }
@@ -288,12 +298,19 @@ export class ChromeManager {
     ].join("\n");
 
     try {
-      const rawBuf = execFileSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", "-"],
-        { input: `${psScript}\r\n`, windowsHide: true, timeout: 10000 },
-      );
-      const out = rawBuf.toString("utf8").trim();
+      const stdoutBuf = await new Promise<Buffer>((resolve, reject) => {
+        const proc = execFile(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", "-"],
+          { windowsHide: true, timeout: 10000, encoding: "buffer" },
+          (err, stdout) => {
+            if (err) reject(err);
+            else resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? "", "utf8"));
+          },
+        );
+        proc.stdin?.end(`${psScript}\r\n`);
+      });
+      const out = stdoutBuf.toString("utf8").trim();
       if (/^VISIBLE:/m.test(out)) {
         return { hadVisibleWindow: true, cleanedCount: 0 };
       }
@@ -335,7 +352,7 @@ export class ChromeManager {
     const detected = detectBrowserExecutable(this.config);
     ensureDir(profileDir);
 
-    const cleanup = this.cleanupWindowlessProfileProcesses(profileDir);
+    const cleanup = await this.cleanupWindowlessProfileProcesses(profileDir);
     if (cleanup.hadVisibleWindow) {
       throw new BridgeError(
         "PROFILE_LOCKED_BY_LOGIN_WINDOW",
